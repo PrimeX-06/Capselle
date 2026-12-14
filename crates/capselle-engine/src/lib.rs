@@ -64,6 +64,7 @@ pub struct CompiledProfile {
     pub actions: Vec<PreparedAction>,
     pub tap: usize,
     pub swap_caps_escape: bool,
+    pub suppress_modified_caps: bool,
     pub caps_scan: u16,
     pub diagnostics: Vec<Diagnostic>,
 }
@@ -489,6 +490,13 @@ pub fn compile_with_swap(
     p: Profile,
     swap_caps_escape: bool,
 ) -> std::result::Result<Arc<CompiledProfile>, Vec<Diagnostic>> {
+    compile_with_options(p, swap_caps_escape, false)
+}
+pub fn compile_with_options(
+    p: Profile,
+    swap_caps_escape: bool,
+    suppress_modified_caps: bool,
+) -> std::result::Result<Arc<CompiledProfile>, Vec<Diagnostic>> {
     let diagnostics = analyze(&p);
     if diagnostics.iter().any(|d| d.severity == Severity::Error) {
         return Err(diagnostics);
@@ -537,6 +545,7 @@ pub fn compile_with_swap(
         actions,
         tap: 0,
         swap_caps_escape,
+        suppress_modified_caps,
         diagnostics,
     }))
 }
@@ -554,6 +563,7 @@ pub struct Decision {
     pub sequence_changed: bool,
     pub replay_down: Option<u16>,
     pub tap_scan: Option<u16>,
+    pub tap_modifiers: u16,
 }
 pub struct Engine {
     pub config: Arc<CompiledProfile>,
@@ -561,6 +571,8 @@ pub struct Engine {
     swallowed: [bool; 512],
     caps_down: bool,
     caps_used: bool,
+    caps_modifier_chord: bool,
+    caps_chord_modifiers: u16,
     caps_since: u64,
     pending_swap: Option<(u16, u64)>,
     sequence: Option<(usize, usize, u64)>,
@@ -578,6 +590,8 @@ impl Engine {
             swallowed: [false; 512],
             caps_down: false,
             caps_used: false,
+            caps_modifier_chord: false,
+            caps_chord_modifiers: 0,
             caps_since: 0,
             pending_swap: None,
             sequence: None,
@@ -590,6 +604,11 @@ impl Engine {
     }
     pub fn quiescent(&self) -> bool {
         !self.physical.iter().any(|v| *v)
+    }
+    pub fn sync_modifier_state(&mut self, scan: u16, down: bool) {
+        if modifier_for_scan(scan).is_some() && (scan as usize) < self.physical.len() {
+            self.physical[scan as usize] = down;
+        }
     }
     pub fn modifiers(&self) -> u16 {
         let mut mask = 0;
@@ -652,6 +671,8 @@ impl Engine {
         self.pending_swap = None;
         self.caps_used = true;
         self.caps_down = false;
+        self.caps_modifier_chord = false;
+        self.caps_chord_modifiers = 0;
         self.sequence = None;
         self.momentary.fill(None);
     }
@@ -762,11 +783,17 @@ impl Engine {
                 self.caps_down = false;
                 self.sequence = None;
                 d.sequence_changed = true;
-                if !self.paused
-                    && !self.caps_used
-                    && e.time_ms.saturating_sub(self.caps_since)
-                        < self.config.profile.caps.timeout_ms as u64
-                {
+                let short_tap = e.time_ms.saturating_sub(self.caps_since)
+                    < self.config.profile.caps.timeout_ms as u64;
+                if !self.paused && short_tap && self.caps_modifier_chord && self.caps_used {
+                    if self.config.swap_caps_escape {
+                        d.tap_scan = Some(1);
+                        d.tap_modifiers = self.caps_chord_modifiers;
+                    } else if !self.config.suppress_modified_caps {
+                        d.tap_scan = Some(self.config.caps_scan);
+                        d.tap_modifiers = self.caps_chord_modifiers;
+                    }
+                } else if !self.paused && !self.caps_used && short_tap {
                     if self.config.swap_caps_escape && k == 58 {
                         d.tap_scan = Some(1);
                     } else if k == 1 && self.config.swap_caps_escape {
@@ -777,6 +804,8 @@ impl Engine {
                         d.action = Some(self.config.tap);
                     }
                 }
+                self.caps_modifier_chord = false;
+                self.caps_chord_modifiers = 0;
             }
             return d;
         }
@@ -796,20 +825,31 @@ impl Engine {
             return d;
         }
         if e.scan == self.config.caps_scan {
-            if (repeat && !self.swallowed[k]) || (!repeat && !isolated && matches!(k, 1 | 58)) {
-                return d;
-            }
+            let modifier_held = self.modifiers() != 0;
+            let other_key_held =
+                self.physical.iter().enumerate().any(|(scan, down)| {
+                    *down && scan != k && modifier_for_scan(scan as u16).is_none()
+                });
             self.swallowed[k] = true;
             d.consume = true;
-            if !repeat {
+            if !self.caps_down {
                 self.caps_down = true;
-                self.caps_used = false;
+                self.caps_used = modifier_held || other_key_held || repeat;
+                self.caps_modifier_chord = modifier_held && !other_key_held;
+                self.caps_chord_modifiers = self.delivered_modifiers();
                 self.caps_since = e.time_ms
             }
             return d;
         }
         if self.caps_down {
-            self.caps_used = true
+            self.caps_used = true;
+            if modifier_for_scan(e.scan).is_some() {
+                self.caps_modifier_chord = true;
+                self.caps_chord_modifiers |= self.delivered_modifiers();
+            } else {
+                self.caps_modifier_chord = false;
+                self.caps_chord_modifiers = 0;
+            }
         }
         if modifier_for_scan(e.scan).is_some() {
             return d;

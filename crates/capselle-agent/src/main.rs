@@ -1,4 +1,4 @@
-use capselle_engine::{CompiledProfile, Diagnostic, Engine, Severity, compile_with_swap};
+use capselle_engine::{CompiledProfile, Diagnostic, Engine, Severity, compile_with_options};
 use capselle_model::*;
 use capselle_windows::{
     protocol::{CapturedKey, Request, Response, Status},
@@ -97,7 +97,12 @@ fn run_agent() -> std::result::Result<(), String> {
     let profile = read_profile(&root, &settings.active_profile);
     let mut applied_fingerprint = (valid_settings && profile.is_ok()).then_some(initial);
     let profile = profile.unwrap_or_else(|_| preset("default").unwrap());
-    let compiled = compile_with_swap(profile, settings.swap_caps_escape).map_err(|d| {
+    let compiled = compile_with_options(
+        profile,
+        settings.swap_caps_escape,
+        settings.suppress_modified_caps,
+    )
+    .map_err(|d| {
         profile_error(
             &d,
             language.text(
@@ -478,7 +483,12 @@ fn refresh_config(
         );
         format!("{message} {error}")
     })?;
-    let compiled = compile_with_swap(profile, settings.swap_caps_escape).map_err(|d| {
+    let compiled = compile_with_options(
+        profile,
+        settings.swap_caps_escape,
+        settings.suppress_modified_caps,
+    )
+    .map_err(|d| {
         profile_error(
             &d,
             language.text(
@@ -521,6 +531,7 @@ fn refresh_tick(
         }
         if state.profile.read().unwrap().profile != profile.profile
             || applied.swap_caps_escape != settings.swap_caps_escape
+            || applied.suppress_modified_caps != settings.suppress_modified_caps
         {
             if let Err(error) = hooks.controller.send(HookControl::Replace(profile.clone())) {
                 *state.last_error.lock().unwrap() = Some(error);

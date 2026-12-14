@@ -48,7 +48,7 @@ Capselle starts the keyboard mapper before opening its settings window.
 
 You can change or clear shortcuts in **Key Editor**. In **Custom Mapping**, choose a Caps-layer trigger and the key combination Capselle should send. Built-in presets stay read-only; saving an edit creates a custom profile based on the selected preset.
 
-Capselle can also swap the standalone Caps Lock and Esc taps in Settings. Modified combinations such as `Ctrl + Esc` keep their normal behavior.
+Capselle can also swap the standalone Caps Lock and Esc taps in Settings. With this option enabled, tapping Caps Lock while holding modifiers sends the matching modified Esc chord, such as `Ctrl + Caps Lock` sending `Ctrl + Esc`. When swapping is off, Settings can optionally suppress modifier + Caps Lock combinations. Holding Caps Lock for the navigation layer never toggles Caps Lock.
 
 ## Mapping, tray, and permissions
 

@@ -59,7 +59,6 @@ struct MenuState {
     dark: bool,
     paused: bool,
     language: Cell<Language>,
-    acrylic: bool,
     selected: Cell<Option<usize>>,
     pressed: Cell<Option<usize>>,
     result: Cell<Option<u32>>,
@@ -87,12 +86,11 @@ impl TrayMenu {
             }
             let (mut dpi, mut dpi_y) = (96, 96);
             GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y);
-            let mut state = Box::new(MenuState {
+            let state = Box::new(MenuState {
                 dpi: dpi as i32,
                 dark,
                 paused,
                 language: Cell::new(settings.language.resolved()),
-                acrylic: false,
                 selected: Cell::new(None),
                 pressed: Cell::new(None),
                 result: Cell::new(None),
@@ -126,12 +124,7 @@ impl TrayMenu {
             if hwnd.is_null() {
                 return Err(std::io::Error::last_os_error().to_string());
             }
-            let material = if settings.material == "solid" {
-                "solid"
-            } else {
-                "acrylic"
-            };
-            state.acrylic = apply_backdrop(hwnd, material, dark) && material == "acrylic";
+            apply_backdrop(hwnd, "solid", dark);
             let corner = DWMWCP_ROUND;
             DwmSetWindowAttribute(
                 hwnd,
@@ -150,7 +143,6 @@ impl TrayMenu {
                 DestroyWindow(hwnd);
                 return Err(error.to_string());
             }
-            BufferedPaintInit();
             let menu = Self { hwnd, state };
             ShowWindow(hwnd, SW_SHOWNORMAL);
             menu.activate();
@@ -180,7 +172,6 @@ impl Drop for TrayMenu {
         unsafe {
             RemoveWindowSubclass(self.hwnd, Some(menu_proc), 1);
             DestroyWindow(self.hwnd);
-            BufferedPaintUnInit();
         }
     }
 }
@@ -217,26 +208,18 @@ impl MenuState {
             let target = BeginPaint(hwnd, &mut paint);
             let mut bounds = RECT::default();
             GetClientRect(hwnd, &mut bounds);
-            let mut dc = std::ptr::null_mut();
-            let buffer =
-                BeginBufferedPaint(target, &bounds, BPBF_TOPDOWNDIB, std::ptr::null(), &mut dc);
-            if buffer == 0 {
-                dc = target;
-            }
+            let dc = target;
             let saved = SaveDC(dc);
             let color = |light: u32, dark: u32| {
                 crate::accent_color_from_registry(if self.dark { dark } else { light })
             };
-            let text = color(0x1b1b1b, 0xf3f3f3);
-            let secondary = color(0x5d5d5d, 0xc5c5c5);
+            let text = color(0x202024, 0xf1f1f3);
+            let secondary = color(0x404046, 0xededf0);
             let brush = GetStockObject(DC_BRUSH);
             SelectObject(dc, brush);
             SelectObject(dc, GetStockObject(NULL_PEN));
             SetBkMode(dc, TRANSPARENT as i32);
-            // Buffered paint uses premultiplied BGRA. Only the surface lets the
-            // system backdrop through. Text and hover states stay opaque.
-            let surface = color(0xf6f6f6, 0x2c2c2c);
-            SetDCBrushColor(dc, surface);
+            SetDCBrushColor(dc, color(0xf6f6f8, 0x1c1c20));
             FillRect(dc, &bounds, brush);
             let px = |n| self.px(n);
             let label = |x, top, height, face: &str, size, weight, tint, value: &str| {
@@ -326,7 +309,7 @@ impl MenuState {
                     language.text("Running", "运行中", "運作中", "執行中")
                 },
             );
-            SetDCBrushColor(dc, color(0xe2e2e2, 0x414141));
+            SetDCBrushColor(dc, color(0xdddddf, 0x414146));
             for y in [52, 177] {
                 FillRect(
                     dc,
@@ -367,7 +350,7 @@ impl MenuState {
                     "Segoe Fluent Icons",
                     16,
                     400,
-                    text,
+                    secondary,
                     glyph,
                 );
                 label(
@@ -382,37 +365,6 @@ impl MenuState {
                 );
             }
             RestoreDC(dc, saved);
-            if buffer != 0 {
-                BufferedPaintSetAlpha(buffer, &bounds, 255);
-                let mut pixels = std::ptr::null_mut();
-                let mut stride = 0;
-                if self.acrylic
-                    && GetBufferedPaintBits(buffer, &mut pixels, &mut stride) == 0
-                    && !pixels.is_null()
-                    && stride >= bounds.right
-                {
-                    GdiFlush();
-                    for y in 0..bounds.bottom {
-                        let row = std::slice::from_raw_parts_mut(
-                            pixels.add((y * stride) as usize),
-                            bounds.right as usize,
-                        );
-                        for pixel in row {
-                            if pixel.rgbRed == surface as u8
-                                && pixel.rgbRed == pixel.rgbGreen
-                                && pixel.rgbRed == pixel.rgbBlue
-                            {
-                                let tint = if self.dark { 31 } else { 174 };
-                                pixel.rgbRed = tint;
-                                pixel.rgbGreen = tint;
-                                pixel.rgbBlue = tint;
-                                pixel.rgbReserved = 180;
-                            }
-                        }
-                    }
-                }
-                EndBufferedPaint(buffer, 1);
-            }
             EndPaint(hwnd, &paint);
         }
     }

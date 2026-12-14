@@ -566,7 +566,13 @@ unsafe extern "system" fn keyboard_proc(code: i32, w: WPARAM, l: LPARAM) -> LRES
             PHYSICAL_MODIFIERS.store(s.engine.delivered_modifiers() as u64, Ordering::Relaxed);
             return false;
         }
-        let mut d = if FOREGROUND_READY.load(Ordering::Acquire) {
+        let foreground_ready = FOREGROUND_READY.load(Ordering::Acquire);
+        if e.scan == s.engine.config.caps_scan {
+            for scan in [29, 0x11d, 42, 54, 56, 0x138, 0x15b, 0x15c] {
+                s.engine.sync_modifier_state(scan, physical_key_down(scan));
+            }
+        }
+        let mut d = if foreground_ready || e.scan == s.engine.config.caps_scan {
             s.engine.handle(e)
         } else {
             capselle_engine::Decision {
@@ -582,12 +588,12 @@ unsafe extern "system" fn keyboard_proc(code: i32, w: WPARAM, l: LPARAM) -> LRES
             }
         }
         if let Some(scan) = d.tap_scan {
-            if send_batch(
-                &[Output { scan, down: true }, Output { scan, down: false }],
-                0,
-            )
-            .is_err()
-            {
+            let mut output = [Output {
+                scan: 0,
+                down: false,
+            }; 18];
+            let output_len = modified_tap(scan, d.tap_modifiers, &mut output);
+            if send_batch(&output[..output_len], s.engine.delivered_modifiers()).is_err() {
                 s.engine.pause(true);
                 INPUT_FAILED.store(true, Ordering::Relaxed);
             }
@@ -748,6 +754,44 @@ fn send_batch(output: &[Output], physical_modifiers: u16) -> Result<usize, Batch
     }
     Err(BatchError::Partial(sent, n))
 }
+
+fn modified_tap(scan: u16, modifiers: u16, output: &mut [Output; 18]) -> usize {
+    let physical = [
+        (16, 29),
+        (32, 0x11d),
+        (64, 42),
+        (128, 54),
+        (256, 56),
+        (512, 0x138),
+        (1024, 0x15b),
+        (2048, 0x15c),
+    ];
+    let mut len = 0;
+    for (bit, key) in physical {
+        if modifiers & bit != 0 {
+            output[len] = Output {
+                scan: key,
+                down: true,
+            };
+            len += 1;
+        }
+    }
+    output[len] = Output { scan, down: true };
+    len += 1;
+    output[len] = Output { scan, down: false };
+    len += 1;
+    for (bit, key) in physical.into_iter().rev() {
+        if modifiers & bit != 0 {
+            output[len] = Output {
+                scan: key,
+                down: false,
+            };
+            len += 1;
+        }
+    }
+    len
+}
+
 fn input(scan: u16, down: bool) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,

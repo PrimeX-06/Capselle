@@ -2715,7 +2715,20 @@ impl CapselleUi {
                     view.save_settings();
                 },
                 cx,
-            ));
+            ))
+            .when(!self.settings.swap_caps_escape, |input| {
+                input.child(self.switch_row(
+                    "suppress-modified-caps",
+                    self.tr("屏蔽修饰键+CapsLock"),
+                    self.settings.suppress_modified_caps,
+                    |view, _| {
+                        view.settings.suppress_modified_caps =
+                            !view.settings.suppress_modified_caps;
+                        view.save_settings();
+                    },
+                    cx,
+                ))
+            });
         let service = surface(p).child(self.switch_row(
             "elevated-agent",
             self.tr("管理员模式"),
@@ -3171,6 +3184,15 @@ impl Render for CapselleUi {
         if self.settings.material == "solid" || !self.backdrop_supported {
             root = root.bg(rgba(p.window));
         }
+        let content_background = if !self.backdrop_supported || self.settings.material == "solid" {
+            p.window
+        } else {
+            let opacity = match self.settings.material.as_str() {
+                "mica" | "mica_alt" => 0xD0,
+                _ => 0x98,
+            };
+            with_alpha(p.window, opacity)
+        };
         let body = match self.page {
             Page::Home => self.home(cx).into_any_element(),
             Page::Keys => self.key_rows(cx).into_any_element(),
@@ -3219,7 +3241,7 @@ impl Render for CapselleUi {
                     .flex()
                     .flex_col()
                     .px_6()
-                    .bg(rgba(p.window))
+                    .bg(rgba(content_background))
                     .child(header)
                     .when(self.page == Page::Keys, |s| {
                         s.child(self.editor_toolbar(cx))

@@ -289,6 +289,12 @@ pub(super) fn text(language: Language, source: &'static str) -> &'static str {
             "交換 Caps Lock 和 Esc",
             "交換 Caps Lock 和 Esc",
         ),
+        "屏蔽修饰键+CapsLock" => (
+            "Suppress modifier + Caps Lock",
+            "屏蔽修饰键+CapsLock",
+            "封鎖修飾鍵+Caps Lock",
+            "封鎖修飾鍵+Caps Lock",
+        ),
         "管理员模式" => (
             "Administrator mode",
             "管理员模式",
