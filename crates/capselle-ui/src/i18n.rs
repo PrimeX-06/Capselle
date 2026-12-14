@@ -302,6 +302,30 @@ pub(super) fn text(language: Language, source: &'static str) -> &'static str {
             "重新啟動輸入服務",
             "重新啟動輸入服務",
         ),
+        "正在重启输入服务" => (
+            "Restarting input service…",
+            "正在重启输入服务",
+            "正在重新啟動輸入服務",
+            "正在重新啟動輸入服務",
+        ),
+        "输入服务已重启，键位映射已恢复" => (
+            "Input service restarted. Keyboard mapping is active.",
+            "输入服务已重启，键位映射已恢复",
+            "輸入服務已重新啟動，按鍵對應已恢復",
+            "輸入服務已重新啟動，按鍵對應已恢復",
+        ),
+        "输入服务未确认恢复，请退出并重新打开 Capselle" => (
+            "The input service did not confirm recovery. Quit and reopen Capselle.",
+            "输入服务未确认恢复，请退出并重新打开 Capselle",
+            "輸入服務未確認恢復，請結束並重新開啟 Capselle",
+            "輸入服務未確認恢復，請結束並重新開啟 Capselle",
+        ),
+        "重启输入服务失败" => (
+            "Could not restart input service",
+            "重启输入服务失败",
+            "無法重新啟動輸入服務",
+            "無法重新啟動輸入服務",
+        ),
         "外观" => ("Appearance", "外观", "外觀", "外觀"),
         "输入" => ("Input", "输入", "輸入", "輸入"),
         "启动与托盘" => (

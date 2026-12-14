@@ -13,6 +13,9 @@ use std::{
     },
 };
 
+mod session;
+use session::SessionRecovery;
+
 struct AgentState {
     profile: RwLock<Arc<CompiledProfile>>,
     last_error: Mutex<Option<String>>,
@@ -203,8 +206,7 @@ fn run_agent() -> std::result::Result<(), String> {
         let _ = show_settings(requested_cheatsheet);
     }
     let mut applied_settings = settings;
-    let mut locked = false;
-    let mut prior_pause = false;
+    let mut session = SessionRecovery::default();
     let mut refresh_at = std::time::Instant::now();
     'agent: loop {
         match host.next_event() {
@@ -235,17 +237,29 @@ fn run_agent() -> std::result::Result<(), String> {
                 host.sequence_hint(hint.as_deref());
             }
             NativeEvent::Session(is_locked) => {
-                if is_locked && !locked {
-                    prior_pause = PAUSED.load(Ordering::Relaxed);
-                    let _ = hooks.controller.send(HookControl::Pause(true));
-                    host.sequence_hint(None);
-                } else if !is_locked && locked {
-                    let _ = hooks.controller.send(HookControl::Pause(prior_pause));
+                if is_locked {
+                    if session.lock() {
+                        if let Err(error) = hooks.controller.send(HookControl::SuspendSession) {
+                            *state.last_error.lock().unwrap() = Some(error);
+                        }
+                        host.sequence_hint(None);
+                    }
+                } else {
+                    session.unlock(std::time::Instant::now());
                 }
-                locked = is_locked;
             }
             NativeEvent::Tick(1) => host.sequence_hint(None),
             NativeEvent::Tick(2) => {
+                if let Some(result) =
+                    session.recover(std::time::Instant::now(), input_desktop_active, || {
+                        hooks.controller.recover_session()
+                    })
+                {
+                    match result {
+                        Ok(()) => *state.last_error.lock().unwrap() = None,
+                        Err(error) => *state.last_error.lock().unwrap() = Some(error),
+                    }
+                }
                 if refresh_tick(
                     &root,
                     &state,
@@ -662,7 +676,14 @@ fn status(state: &AgentState, include_capture: bool) -> Status {
         paused: PAUSED.load(Ordering::Relaxed),
         elevated: elevated(),
         profile,
-        last_error: state.last_error.lock().ok().and_then(|v| v.clone()),
+        last_error: state.last_error.lock().ok().and_then(|v| v.clone()).or_else(|| {
+            INPUT_FAILED.load(Ordering::Relaxed).then(|| current_language().text(
+                "Windows blocked simulated input; mapping is paused. Restart the input service to restore it.",
+                "Windows 阻止了模拟输入，映射已暂停。请重启输入服务恢复。",
+                "Windows 阻擋了模擬輸入，按鍵對應已暫停。請重新啟動輸入服務以恢復。",
+                "Windows 封鎖了模擬輸入，按鍵對應已暫停。請重新啟動輸入服務以恢復。",
+            ).into())
+        }),
         callbacks: CALLBACKS.load(Ordering::Relaxed),
         p99_us: P99_NS.load(Ordering::Relaxed) as f64 / 1000.0,
         queue_dropped: DROPPED.load(Ordering::Relaxed)

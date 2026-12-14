@@ -70,6 +70,7 @@ fn status_matches(left: &Option<Status>, right: &Option<Status>) -> bool {
                 && left.elevated == right.elevated
                 && left.profile == right.profile
                 && left.last_error == right.last_error
+                && left.hook_installs == right.hook_installs
                 && left
                     .captured
                     .as_ref()
@@ -260,6 +261,8 @@ struct CapselleUi {
     recording: Option<String>,
     capture_generation: u64,
     closing: bool,
+    restarting_input: bool,
+    input_notice: String,
     notice: String,
     material: WindowBackgroundAppearance,
     applied_material: WindowBackgroundAppearance,
@@ -400,6 +403,8 @@ impl CapselleUi {
             recording: None,
             capture_generation: 0,
             closing: false,
+            restarting_input: false,
+            input_notice: String::new(),
             notice: String::new(),
             material,
             applied_material: material,
@@ -647,6 +652,46 @@ impl CapselleUi {
                 self.notice = format!("{}：{error}", self.tr("后台未连接"));
             }
         }
+    }
+    fn restart_input(&mut self, cx: &mut Context<Self>) {
+        if self.restarting_input {
+            return;
+        }
+        self.restarting_input = true;
+        self.input_notice = self.tr("正在重启输入服务").into();
+        let installs = self.agent.as_ref().map_or(0, |status| status.hook_installs);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async { agent_request(&Request::RestartHook) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.restarting_input = false;
+                view.input_notice = match result {
+                    Ok(response) => {
+                        let recovered = response.ok
+                            && response.status.as_ref().is_some_and(|status| {
+                                status.running && !status.paused && status.hook_installs > installs
+                            });
+                        if let Some(status) = response.status {
+                            view.agent = Some(status);
+                        }
+                        if recovered {
+                            view.tr("输入服务已重启，键位映射已恢复").into()
+                        } else if response.ok {
+                            view.tr("输入服务未确认恢复，请退出并重新打开 Capselle")
+                                .into()
+                        } else {
+                            format!("{}：{}", view.tr("重启输入服务失败"), response.message)
+                        }
+                    }
+                    Err(error) => format!("{}：{error}", view.tr("重启输入服务失败")),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
     }
     fn retry_agent(&mut self, cx: &mut Context<Self>) {
         self.notice = self.tr("正在恢复键位映射").into();
@@ -2685,14 +2730,28 @@ impl CapselleUi {
             self.tr("键位映射"),
             self.button(
                 "restart-hook",
-                self.tr("重启输入服务"),
+                self.tr(if self.restarting_input {
+                    "正在重启输入服务"
+                } else {
+                    "重启输入服务"
+                }),
                 ButtonTone::Normal,
-                |view, _, _| view.update_agent(Request::RestartHook),
+                |view, _, cx| view.restart_input(cx),
                 cx,
             ),
             p,
             false,
         ));
+        let service = service.when(!self.input_notice.is_empty(), |service| {
+            service.child(
+                div()
+                    .px_3()
+                    .pb_2()
+                    .text_xs()
+                    .text_color(rgb(p.muted))
+                    .child(self.input_notice.clone()),
+            )
+        });
         let column = || {
             div()
                 .min_w(px(0.))

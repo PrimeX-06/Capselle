@@ -13,7 +13,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     System::{
-        LibraryLoader::GetModuleHandleW, SystemInformation::GetTickCount64,
+        LibraryLoader::GetModuleHandleW, StationsAndDesktops::*, SystemInformation::GetTickCount64,
         Threading::GetCurrentThreadId,
     },
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
@@ -30,6 +30,7 @@ pub static LATENCY_BINS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 pub static CAPTURE_SCAN: AtomicU64 = AtomicU64::new(0);
 pub static CAPTURE_MODIFIERS: AtomicU64 = AtomicU64::new(0);
 pub static CAPTURE_CANCELLED: AtomicBool = AtomicBool::new(false);
+pub static INPUT_FAILED: AtomicBool = AtomicBool::new(false);
 
 // Published by the Agent after validation. Only the message loop and error
 // reporting use this snapshot, never the low-level keyboard callback.
@@ -56,11 +57,15 @@ pub enum HookControl {
         bypass: bool,
     },
     Pause(bool),
+    SuspendSession,
     Capture {
         enabled: bool,
         allow_modifier: bool,
     },
-    Restart(SyncSender<Result<(), String>>),
+    Restart {
+        paused: Option<bool>,
+        reply: SyncSender<Result<(), String>>,
+    },
     Stop,
 }
 #[derive(Clone)]
@@ -70,8 +75,18 @@ pub struct HookController {
 }
 impl HookController {
     pub fn restart(&self) -> Result<(), String> {
+        // A manual service restart also restores mapping after an input error
+        // left the engine paused. Automatic recovery retains the user's choice.
+        self.restart_with_pause(Some(false))
+    }
+
+    pub fn recover_session(&self) -> Result<(), String> {
+        self.restart_with_pause(None)
+    }
+
+    fn restart_with_pause(&self, paused: Option<bool>) -> Result<(), String> {
         let (reply, result) = mpsc::sync_channel(1);
-        self.send(HookControl::Restart(reply))?;
+        self.send(HookControl::Restart { paused, reply })?;
         result
             .recv_timeout(std::time::Duration::from_secs(2))
             .map_err(|_| {
@@ -109,6 +124,8 @@ struct HookState {
     capturing: bool,
     allow_modifier_capture: bool,
     capture_was_paused: bool,
+    user_paused: bool,
+    session_suspended: bool,
 }
 thread_local! {static STATE:RefCell<Option<HookState>>=const{RefCell::new(None)};}
 fn apply_pending(s: &mut HookState) {
@@ -121,6 +138,63 @@ fn apply_pending(s: &mut HookState) {
                 crate::post_native(101, FOREGROUND.load(Ordering::Relaxed));
             }
         }
+    }
+}
+fn recover_input(s: &mut HookState, paused: Option<bool>, is_down: impl FnMut(u16) -> bool) {
+    if let Some(paused) = paused {
+        s.user_paused = paused;
+    }
+    if s.capturing {
+        CAPTURE_SCAN.store(0, Ordering::Relaxed);
+        CAPTURE_MODIFIERS.store(0, Ordering::Relaxed);
+        CAPTURE_CANCELLED.store(true, Ordering::Relaxed);
+    }
+    s.capturing = false;
+    s.allow_modifier_capture = false;
+    s.session_suspended = false;
+    s.engine.reconcile_released(is_down);
+    s.engine.pause(s.user_paused);
+    INPUT_FAILED.store(false, Ordering::Relaxed);
+    PAUSED.store(s.engine.paused, Ordering::Relaxed);
+    PHYSICAL_MODIFIERS.store(s.engine.delivered_modifiers() as u64, Ordering::Relaxed);
+    apply_pending(s);
+}
+
+fn physical_key_down(scan: u16) -> bool {
+    let scan = if scan & 256 != 0 {
+        0xe000 | (scan & 255) as u32
+    } else {
+        scan as u32
+    };
+    let vk = unsafe { MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX) };
+    // Unknown scan codes retain their release ownership.
+    vk == 0 || unsafe { GetAsyncKeyState(vk as i32) } < 0
+}
+
+/// GetAsyncKeyState is meaningful only on the active input desktop. Do not
+/// reconcile held keys or reinstall the hook while Windows is still switching.
+pub fn input_desktop_active() -> bool {
+    unsafe {
+        let input = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        if input.is_null() {
+            return false;
+        }
+        let current = GetThreadDesktop(GetCurrentThreadId());
+        let name = |desktop| {
+            let mut buffer = [0u16; 256];
+            let mut needed = 0;
+            (GetUserObjectInformationW(
+                desktop,
+                UOI_NAME,
+                buffer.as_mut_ptr().cast(),
+                size_of_val(&buffer) as u32,
+                &mut needed,
+            ) != 0)
+                .then_some(buffer)
+        };
+        let active = name(input).zip(name(current)).is_some_and(|(a, b)| a == b);
+        CloseDesktop(input);
+        active
     }
 }
 pub struct HookSession {
@@ -146,6 +220,8 @@ impl HookSession {
                 capturing: false,
                 allow_modifier_capture: false,
                 capture_was_paused: false,
+                user_paused: false,
+                session_suspended: false,
             })
         });
         let hook = install_hook()?;
@@ -161,7 +237,19 @@ impl HookSession {
         for c in self.receiver.try_iter() {
             match c {
                 HookControl::Stop => stop = true,
-                HookControl::Restart(reply) => {
+                HookControl::Restart { paused, reply } => {
+                    if !input_desktop_active() {
+                        let _ = reply.send(Err(agent_language()
+                            .unwrap_or_default()
+                            .text(
+                                "Unlock Windows before restarting the input service.",
+                                "请解锁 Windows 后重启输入服务。",
+                                "請解鎖 Windows 後重新啟動輸入服務。",
+                                "請解鎖 Windows 後重新啟動輸入服務。",
+                            )
+                            .into()));
+                        continue;
+                    }
                     // Both hooks run on this thread. Replace the old one before
                     // pumping more events, and keep it if installation fails.
                     let result = install_hook().map(|replacement| {
@@ -170,6 +258,15 @@ impl HookSession {
                         self.installs += 1;
                         HOOK_INSTALLS.store(self.installs as u64, Ordering::Relaxed);
                     });
+                    if result.is_ok() {
+                        STATE.with(|slot| {
+                            if let Some(s) = slot.borrow_mut().as_mut() {
+                                recover_input(s, paused, physical_key_down);
+                            }
+                        });
+                        FOREGROUND_READY.store(false, Ordering::Release);
+                        crate::post_native(101, crate::foreground_window());
+                    }
                     let _ = reply.send(result);
                 }
                 c => STATE.with(|s| {
@@ -183,14 +280,29 @@ impl HookSession {
                                 FOREGROUND_READY.store(true, Ordering::Release)
                             }
                             HookControl::Pause(p) => {
-                                s.engine.pause(p);
-                                PAUSED.store(p, Ordering::Relaxed)
+                                s.user_paused = p;
+                                if s.capturing {
+                                    s.capture_was_paused = p;
+                                }
+                                s.engine.pause(p || s.session_suspended || s.capturing);
+                                PAUSED.store(s.engine.paused, Ordering::Relaxed)
+                            }
+                            HookControl::SuspendSession => {
+                                s.session_suspended = true;
+                                if s.capturing {
+                                    s.capturing = false;
+                                    s.allow_modifier_capture = false;
+                                    CAPTURE_SCAN.store(0, Ordering::Relaxed);
+                                    CAPTURE_CANCELLED.store(true, Ordering::Relaxed);
+                                }
+                                s.engine.pause(true);
+                                PAUSED.store(true, Ordering::Relaxed);
                             }
                             HookControl::Capture {
                                 enabled: true,
                                 allow_modifier,
                             } => {
-                                if s.engine.quiescent() {
+                                if !s.session_suspended && s.engine.quiescent() {
                                     s.capturing = true;
                                     s.allow_modifier_capture = allow_modifier;
                                     s.capture_was_paused = s.engine.paused;
@@ -199,8 +311,8 @@ impl HookSession {
                                     CAPTURE_CANCELLED.store(false, Ordering::Relaxed)
                                 }
                             }
-                            HookControl::Capture { enabled: false, .. } => {
-                                if s.capturing && CAPTURE_SCAN.load(Ordering::Relaxed) == 0 {
+                            HookControl::Capture { enabled: false, .. } if s.capturing => {
+                                if CAPTURE_SCAN.load(Ordering::Relaxed) == 0 {
                                     CAPTURE_CANCELLED.store(true, Ordering::Relaxed);
                                 }
                                 s.capturing = false;
@@ -466,6 +578,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, w: WPARAM, l: LPARAM) -> LRES
         if let Some(scan) = d.replay_down {
             if send_batch(&[Output { scan, down: true }], 0).is_err() {
                 s.engine.pause(true);
+                INPUT_FAILED.store(true, Ordering::Relaxed);
             }
         }
         if let Some(scan) = d.tap_scan {
@@ -476,13 +589,15 @@ unsafe extern "system" fn keyboard_proc(code: i32, w: WPARAM, l: LPARAM) -> LRES
             .is_err()
             {
                 s.engine.pause(true);
+                INPUT_FAILED.store(true, Ordering::Relaxed);
             }
         }
         if let Some(a) = d.action {
             let prepared = &s.engine.config.actions[a];
             if !prepared.output.is_empty() {
                 if send_batch(&prepared.output, s.engine.delivered_modifiers()).is_err() {
-                    s.engine.pause(true)
+                    s.engine.pause(true);
+                    INPUT_FAILED.store(true, Ordering::Relaxed);
                 }
             } else if s
                 .work

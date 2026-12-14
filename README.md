@@ -15,9 +15,9 @@ Capselle makes **Caps Lock a temporary keyboard layer** for cursor movement, tex
 
 ## Get Capselle
 
-The repository currently contains the source code; a packaged Windows download has not been published yet. You can build and run Capselle from source using the steps below. Check [Releases](https://github.com/PrimeX-06/Capselle/releases) for future packages.
+Download **capselle-windows-x86_64.exe** from the [latest release](https://github.com/PrimeX-06/Capselle/releases/latest) for Windows 11, 64-bit. Run the executable directly; no installer is required. Each release includes a `SHA256SUMS` file for verifying the download.
 
-### Requirements
+### Source build requirements
 
 - Windows 11, 64-bit
 - A stable Rust toolchain with Rust 2024 edition support
@@ -32,7 +32,7 @@ cargo build --locked --release -p capselle
 .\target\release\capselle.exe
 ```
 
-Capselle starts the keyboard mapper before opening its settings window. No installer is included in this source repository.
+Capselle starts the keyboard mapper before opening its settings window.
 
 ## Default shortcuts
 

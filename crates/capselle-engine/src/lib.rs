@@ -655,6 +655,17 @@ impl Engine {
         self.sequence = None;
         self.momentary.fill(None);
     }
+    /// Recover key-up events lost while Windows was on another desktop.
+    /// Retain ownership of keys which are still physically held.
+    pub fn reconcile_released(&mut self, mut is_down: impl FnMut(u16) -> bool) {
+        self.cancel_transient();
+        for scan in 0..self.physical.len() {
+            if self.physical[scan] && !is_down(scan as u16) {
+                self.physical[scan] = false;
+                self.swallowed[scan] = false;
+            }
+        }
+    }
     pub fn pass_current(&mut self, scan: u16) {
         if (scan as usize) < 512 {
             self.swallowed[scan as usize] = false;
