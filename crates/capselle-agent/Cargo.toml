@@ -1,0 +1,18 @@
+[package]
+name = "capselle-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+autobins = false
+
+[lib]
+path = "src/main.rs"
+
+[dependencies]
+capselle-model = { path = "../capselle-model" }
+capselle-engine = { path = "../capselle-engine" }
+capselle-windows = { path = "../capselle-windows" }
+serde_json.workspace = true
+toml.workspace = true
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation","Win32_System_Threading","Win32_System_RemoteDesktop","Win32_UI_WindowsAndMessaging","Win32_Security"] }

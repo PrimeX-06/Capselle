@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>Capselle Fluent</title>
+  <desc>A Fluent-inspired CapsLock keycap icon. A softly rounded, layered keycap forms an open C, with a warm indicator wrapping around its upper-right corner and a small diagonal key mark inside.</desc>
+  <defs>
+    <linearGradient id="keycap-face" x1="30" y1="40" x2="220" y2="218" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#7186E5"/>
+      <stop offset="0.48" stop-color="#4D5DB8"/>
+      <stop offset="1" stop-color="#343A83"/>
+    </linearGradient>
+    <linearGradient id="indicator-face" x1="170" y1="44" x2="230" y2="136" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#FF9A78"/>
+      <stop offset="0.52" stop-color="#F9684B"/>
+      <stop offset="1" stop-color="#D9483F"/>
+    </linearGradient>
+    <linearGradient id="key-mark" x1="70" y1="104" x2="120" y2="126" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#AEBBFF"/>
+      <stop offset="1" stop-color="#7789E8"/>
+    </linearGradient>
+    <filter id="soft-shadow" x="4" y="28" width="252" height="220" color-interpolation-filters="sRGB" filterUnits="userSpaceOnUse">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="5"/>
+      <feOffset dy="5"/>
+      <feComponentTransfer><feFuncA type="linear" slope="0.20"/></feComponentTransfer>
+      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+  <g filter="url(#soft-shadow)">
+    <path id="keycap-c" fill="url(#keycap-face)"
+          d="M167 48H52Q44 48 38 54L22 70Q16 76 16 84V172Q16 180 22 186L38 202Q44 208 52 208H204Q212 208 218 202L234 186Q240 180 240 172V137L216 161V166Q216 170 212 174L206 180Q202 184 198 184H58Q54 184 50 180L44 174Q40 170 40 166V90Q40 86 44 82L50 76Q54 72 58 72H147Z"/>
+    <path id="keycap-highlight" d="M51 58H164M28 82L39 71M28 174V86" fill="none" stroke="#FFFFFF" stroke-opacity="0.24" stroke-width="3" stroke-linecap="round"/>
+    <path id="indicator" fill="url(#indicator-face)"
+          d="M183 48H204Q212 48 218 54L234 70Q240 76 240 84V115L216 139V90Q216 86 212 82L206 76Q202 72 198 72H163Z"/>
+    <path id="indicator-highlight" d="M181 55H203Q208 55 212 59L229 76" fill="none" stroke="#FFFFFF" stroke-opacity="0.42" stroke-width="3" stroke-linecap="round"/>
+    <path id="keycap-mark" fill="url(#key-mark)" d="M75 108H124Q127 108 124 111L114 121H65Z"/>
+  </g>
+</svg>

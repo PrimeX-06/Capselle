@@ -1,0 +1,3252 @@
+mod i18n;
+mod name_input;
+use capselle_engine::{
+    Diagnostic, Severity, analyze,
+    editing::{primary_binding, replace_recorded_chord},
+};
+use capselle_model::*;
+use capselle_windows::{
+    activate_mapping,
+    protocol::{Request, Status},
+    request as agent_request, system_accent_color,
+};
+use gpui::{
+    Animation, AnimationExt, App, Bounds, Context, FocusHandle, InteractiveElement, IntoElement,
+    KeyDownEvent, PathPromptOptions, Render, Role, SharedString, SpringAnimation, SpringConfig,
+    SpringPlayback, Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
+    WindowOptions, deferred, div, prelude::*, px, rgb, rgba, size,
+};
+use gpui_platform::application;
+use name_input::NameInput;
+use std::{path::PathBuf, time::Duration};
+
+const LANGUAGES: [Language; 4] = [Language::En, Language::ZhCn, Language::ZhHk, Language::ZhTw];
+
+fn language_label(language: Language, system: Language) -> &'static str {
+    if language == system {
+        language.text(
+            "English (System)",
+            "简体中文（系统）",
+            "繁體中文（香港）（系統）",
+            "繁體中文（台灣）（系統）",
+        )
+    } else {
+        language.text(
+            "English",
+            "简体中文",
+            "繁體中文（香港）",
+            "繁體中文（台灣）",
+        )
+    }
+}
+
+// Pane's smooth cubic Bezier (0.2, 0, 0, 1). Invert x before evaluating y.
+fn pane_ease(progress: f32) -> f32 {
+    let progress = progress.clamp(0., 1.);
+    let mut lower = 0.0f32;
+    let mut upper = 1.0f32;
+    for _ in 0..12 {
+        let t = (lower + upper) * 0.5;
+        let x = 0.6f32 * (1.0f32 - t).powi(2) * t + t * t * t;
+        if x < progress {
+            lower = t;
+        } else {
+            upper = t;
+        }
+    }
+    let t = (lower + upper) * 0.5;
+    t * t * (3.0f32 - 2.0f32 * t)
+}
+
+fn tr(language: Language, source: &'static str) -> &'static str {
+    i18n::text(language, source)
+}
+
+fn status_matches(left: &Option<Status>, right: &Option<Status>) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => {
+            left.running == right.running
+                && left.paused == right.paused
+                && left.elevated == right.elevated
+                && left.profile == right.profile
+                && left.last_error == right.last_error
+                && left
+                    .captured
+                    .as_ref()
+                    .map(|key| (key.scan_code, key.modifier_mask))
+                    == right
+                        .captured
+                        .as_ref()
+                        .map(|key| (key.scan_code, key.modifier_mask))
+                && left.capture_cancelled == right.capture_cancelled
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Home,
+    Keys,
+    Settings,
+}
+impl Page {
+    fn index(self) -> usize {
+        match self {
+            Self::Home => 0,
+            Self::Keys => 1,
+            Self::Settings => 2,
+        }
+    }
+    fn label(self, language: Language) -> &'static str {
+        match self {
+            Self::Home => tr(language, "主页"),
+            Self::Keys => tr(language, "键位编辑"),
+            Self::Settings => tr(language, "设置"),
+        }
+    }
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Home => "\u{E80F}",
+            Self::Keys => "\u{E765}",
+            Self::Settings => "\u{E713}",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Category {
+    Cursor,
+    Selection,
+    Edit,
+    Custom,
+}
+impl Category {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Cursor => "cursor",
+            Self::Selection => "selection",
+            Self::Edit => "edit",
+            Self::Custom => "custom",
+        }
+    }
+    fn label(self, language: Language) -> &'static str {
+        match self {
+            Self::Cursor => tr(language, "光标移动"),
+            Self::Selection => tr(language, "文字选区"),
+            Self::Edit => tr(language, "删除与编辑"),
+            Self::Custom => tr(language, "自定义映射"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Palette {
+    window: u32,
+    sidebar: u32,
+    surface: u32,
+    keycap_face: u32,
+    keycap_edge: u32,
+    surface_alt: u32,
+    border: u32,
+    text: u32,
+    muted: u32,
+    accent: u32,
+    accent_text: u32,
+    accent_ink: u32,
+    accent_soft: u32,
+    hover: u32,
+    danger: u32,
+    success: u32,
+    switch_off: u32,
+}
+impl Palette {
+    fn new(dark: bool, accent: u32) -> Self {
+        // Prefer white on system accents that meet 4.5:1, including Windows blue.
+        let linear = |shift: u32| {
+            let c = ((accent >> shift) & 255) as f32 / 255.;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let luminance = 0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0);
+        let accent_text = if 1.05 / (luminance + 0.05) < 4.5 {
+            0x000000
+        } else {
+            0xFFFFFF
+        };
+        let ink = |shift: u32| {
+            let component = (accent >> shift) & 255;
+            let value = if dark {
+                (component + 2 * 255) / 3
+            } else {
+                component * 2 / 3
+            };
+            value << shift
+        };
+        let accent_ink = ink(16) | ink(8) | ink(0);
+        let accent_soft = with_alpha(accent, if dark { 0x2C } else { 0x19 });
+        if dark {
+            Self {
+                window: 0x1C1C20FF,
+                sidebar: 0x1C1C20B8,
+                surface: 0x262629FF,
+                keycap_face: 0x30323AFF,
+                keycap_edge: 0x191A1FFF,
+                surface_alt: 0xFFFFFF12,
+                border: 0xFFFFFF14,
+                text: 0xF0F0F3,
+                muted: 0xB5B8C7,
+                accent,
+                accent_text,
+                accent_ink,
+                accent_soft,
+                hover: 0xFFFFFF0B,
+                danger: 0xFF929B,
+                success: 0x79C9AE,
+                switch_off: 0x565969FF,
+            }
+        } else {
+            Self {
+                window: 0xF6F6F8FF,
+                sidebar: 0xF6F6F8BB,
+                surface: 0xFFFFFFFF,
+                keycap_face: 0xF4F6FAFF,
+                keycap_edge: 0xE0E5EDFF,
+                surface_alt: 0x27314209,
+                border: 0x00000014,
+                text: 0x242428,
+                muted: 0x585E70,
+                accent,
+                accent_text,
+                accent_ink,
+                accent_soft,
+                hover: 0x17244908,
+                danger: 0xB3263A,
+                success: 0x137357,
+                switch_off: 0xB9BDCEFF,
+            }
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum Confirmation {
+    Rename(gpui::Entity<NameInput>),
+    Delete,
+    Close,
+}
+
+#[derive(Clone, Copy)]
+enum ButtonTone {
+    Normal,
+    Primary,
+    Selected,
+    Destructive,
+}
+
+struct CapselleUi {
+    root: PathBuf,
+    profile: Profile,
+    confirmation: Option<Confirmation>,
+    history: EditHistory,
+    settings: Settings,
+    page: Page,
+    category: Category,
+    focus: FocusHandle,
+    recording: Option<String>,
+    capture_generation: u64,
+    closing: bool,
+    notice: String,
+    material: WindowBackgroundAppearance,
+    applied_material: WindowBackgroundAppearance,
+    applied_window_style: Option<(String, bool)>,
+    backdrop_supported: bool,
+    system_dark: bool,
+    system_accent: u32,
+    system_language: Language,
+    language: Language,
+    agent: Option<Status>,
+    diagnostics: Vec<Diagnostic>,
+    page_revision: u64,
+    profile_menu: bool,
+    language_menu: Option<usize>,
+    actions: Vec<ActionInfo>,
+    profile_menu_index: usize,
+    profiles: Vec<Profile>,
+}
+
+impl CapselleUi {
+    fn tr(&self, source: &'static str) -> &'static str {
+        tr(self.language, source)
+    }
+
+    fn update_system_language(&mut self, language: Language) {
+        self.system_language = language;
+        if self.settings.language == Language::System {
+            self.language = language;
+            self.actions = localized_actions(language);
+            self.language_menu = None;
+        }
+    }
+
+    fn set_language(&mut self, language: Language) {
+        self.settings.language = if language == self.system_language {
+            Language::System
+        } else {
+            language
+        };
+        self.language = language;
+        self.actions = localized_actions(self.language);
+        self.language_menu = None;
+        self.diagnostics = analyze(self.displayed_profile());
+        self.save_settings();
+    }
+
+    fn sync_rename_appearance(&self, cx: &mut Context<Self>) {
+        if let Some(Confirmation::Rename(input)) = &self.confirmation {
+            let palette = self.palette();
+            let language = self.language;
+            input.update(cx, |input, cx| input.sync_appearance(palette, language, cx));
+        }
+    }
+
+    fn refresh_profile_menu(&mut self) {
+        self.profiles = list_profiles(&self.root);
+        self.profile_menu_index = self
+            .profiles
+            .iter()
+            .position(|profile| profile.id == self.profile.id)
+            .unwrap_or(0);
+    }
+
+    fn new(cx: &mut Context<Self>) -> Self {
+        let root = config_dir();
+        let settings = read_settings(&root).unwrap_or_default();
+        let profile = read_profile(&root, &settings.active_profile)
+            .unwrap_or_else(|_| preset("default").unwrap());
+        let history = EditHistory::new(profile.clone());
+        let diagnostics = analyze(&profile);
+        let system_language = Language::System.resolved();
+        let language = match settings.language {
+            Language::System => system_language,
+            fixed => fixed,
+        };
+        let material = material_from_setting(&settings.material);
+        let page = if std::env::args().any(|arg| arg == "--cheatsheet") {
+            Page::Keys
+        } else {
+            Page::Home
+        };
+        let profiles = list_profiles(&root);
+        let agent = read_agent_status().ok();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let (dark, accent, language, result) = cx
+                    .background_executor()
+                    .spawn(async {
+                        (
+                            system_prefers_dark(),
+                            system_accent_color(),
+                            Language::System.resolved(),
+                            read_agent_status(),
+                        )
+                    })
+                    .await;
+                if this
+                    .update(cx, |view, cx| {
+                        let mut changed = false;
+                        if view.system_dark != dark {
+                            view.system_dark = dark;
+                            changed = true;
+                        }
+                        if view.system_accent != accent {
+                            view.system_accent = accent;
+                            changed = true;
+                        }
+                        if view.system_language != language {
+                            view.update_system_language(language);
+                            changed = true;
+                        }
+                        let agent = result.ok();
+                        if !status_matches(&view.agent, &agent) {
+                            view.agent = agent;
+                            changed = true;
+                        }
+                        if changed {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Self {
+            root,
+            profile,
+            confirmation: None,
+            history,
+            settings,
+            page,
+            category: Category::Cursor,
+            focus: cx.focus_handle(),
+            recording: None,
+            capture_generation: 0,
+            closing: false,
+            notice: String::new(),
+            material,
+            applied_material: material,
+            applied_window_style: None,
+            backdrop_supported: true,
+            system_dark: system_prefers_dark(),
+            system_accent: system_accent_color(),
+            language,
+            agent,
+            diagnostics,
+            system_language,
+            page_revision: 0,
+            profile_menu: false,
+            language_menu: None,
+            actions: localized_actions(language),
+            profile_menu_index: 0,
+            profiles,
+        }
+    }
+
+    fn dark_theme(&self) -> bool {
+        match self.settings.theme.as_str() {
+            "light" => false,
+            "dark" => true,
+            _ => self.system_dark,
+        }
+    }
+    fn palette(&self) -> Palette {
+        Palette::new(self.dark_theme(), self.system_accent)
+    }
+    fn spring(&self) -> SpringAnimation {
+        SpringAnimation::new(SpringConfig::new(620., 45., 1.))
+            .with_epsilon(0.003)
+            .playback(
+                if self.settings.reduce_motion || !self.settings.animations {
+                    SpringPlayback::Completed
+                } else {
+                    SpringPlayback::Running
+                },
+            )
+    }
+    fn displayed_profile(&self) -> &Profile {
+        &self.history.current
+    }
+
+    fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
+        if self.page != page {
+            self.page = page;
+            self.page_revision += 1;
+            self.profile_menu = false;
+            self.language_menu = None;
+            self.cancel_recording();
+            cx.notify();
+        }
+    }
+
+    fn save_settings(&mut self) {
+        self.settings.active_profile = self.profile.id.clone();
+        if let Err(error) = save_settings(&self.root, &self.settings) {
+            self.notice = format!("{}：{error}", self.tr("保存设置失败"));
+        } else {
+            self.notice.clear();
+        }
+    }
+
+    fn dirty(&self) -> bool {
+        self.history.current != self.profile
+    }
+
+    fn stage(&mut self, candidate: Profile) {
+        self.history.stage(candidate);
+        self.diagnostics = analyze(self.displayed_profile());
+        self.notice.clear();
+    }
+
+    fn discard(&mut self) {
+        self.cancel_recording();
+        self.history = EditHistory::new(self.profile.clone());
+        self.diagnostics = analyze(&self.profile);
+        self.notice.clear();
+    }
+
+    fn activate_profile(&mut self, profile: Profile) -> Result<()> {
+        self.validate_profile(&profile)?;
+        self.select_validated(profile)
+    }
+
+    fn validate_profile(&self, profile: &Profile) -> Result<()> {
+        if analyze(profile)
+            .iter()
+            .any(|item| item.severity == Severity::Error)
+        {
+            return Err(self.tr("方案存在冲突，请先修复标红的按键").into());
+        }
+        Ok(())
+    }
+
+    fn select_validated(&mut self, profile: Profile) -> Result<()> {
+        if self.settings.active_profile != profile.id {
+            let mut settings = self.settings.clone();
+            settings.active_profile = profile.id.clone();
+            save_settings(&self.root, &settings)?;
+            self.settings = settings;
+        }
+        self.profile = profile;
+        self.discard();
+        self.profiles = list_profiles(&self.root);
+        Ok(())
+    }
+
+    fn save(&mut self) {
+        self.cancel_recording();
+        if !self.dirty() {
+            return;
+        }
+        let mut candidate = self
+            .profile
+            .edit(|profile| *profile = self.history.current.clone());
+        if candidate.id != self.profile.id {
+            candidate.name = unique_name(&candidate.name, &self.profiles, self.language);
+        }
+        let result = self.persist_profile(candidate);
+        self.notice = match result {
+            Ok(()) => self.tr("方案已保存").into(),
+            Err(error) => format!("{}：{error}", self.tr("保存失败")),
+        };
+    }
+
+    fn persist_profile(&mut self, profile: Profile) -> Result<()> {
+        self.validate_profile(&profile)?;
+        let created = profile.id != self.profile.id;
+        if !created && read_profile(&self.root, &profile.id)? != self.profile {
+            return Err(self.tr("磁盘上的方案已更改，请重新载入后再编辑").into());
+        }
+        let id = profile.id.clone();
+        save_profile(&self.root, &profile)?;
+        if let Err(error) = self.select_validated(profile) {
+            if created {
+                delete_profile(&self.root, &id)?;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn choose_profile(&mut self, id: &str) {
+        self.profile_menu = false;
+        if self.dirty() {
+            self.notice = self.tr("请先保存或放弃当前修改").into();
+            return;
+        }
+        self.cancel_recording();
+        if let Err(error) = read_profile(&self.root, id).and_then(|p| self.activate_profile(p)) {
+            self.notice = format!("{}：{error}", self.tr("切换方案失败"));
+        }
+    }
+
+    fn begin_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.profile.kind != ProfileKind::Custom || self.dirty() {
+            return;
+        }
+        self.cancel_recording();
+        self.profile_menu = false;
+        let input =
+            cx.new(|cx| NameInput::new(&self.profile.name, self.palette(), self.language, cx));
+        input.read(cx).focus.clone().focus(window, cx);
+        self.confirmation = Some(Confirmation::Rename(input));
+    }
+
+    fn rename_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Confirmation::Rename(input)) = self.confirmation.clone() else {
+            return;
+        };
+        if input.read(cx).composing() || self.dirty() || self.profile.kind != ProfileKind::Custom {
+            return;
+        }
+        let name = input.read(cx).text.trim().to_owned();
+        let profiles = list_profiles(&self.root);
+        let result = if name.is_empty() {
+            Err(self.tr("请输入方案名称").to_owned())
+        } else if name == self.profile.name {
+            Ok(())
+        } else if profiles.iter().any(|other| {
+            other.id != self.profile.id
+                && (other.name == name
+                    || profile_display_name(other, &profiles, self.language) == name)
+        }) {
+            Err(self.tr("已有同名方案，请换一个名称").to_owned())
+        } else {
+            let mut profile = self.profile.clone();
+            profile.name = name;
+            self.persist_profile(profile)
+        };
+        match result {
+            Ok(()) => {
+                self.confirmation = None;
+                self.focus.focus(window, cx);
+            }
+            Err(error) => input.update(cx, |field, cx| {
+                field.error = error;
+                field.focus.focus(window, cx);
+                cx.notify();
+            }),
+        }
+        cx.notify();
+    }
+
+    fn delete_current(&mut self) {
+        self.confirmation = None;
+        if self.profile.kind != ProfileKind::Custom || self.dirty() {
+            return;
+        }
+        let previous = self.profile.clone();
+        let fallback = previous
+            .based_on
+            .as_deref()
+            .and_then(|id| preset(id).ok())
+            .unwrap_or_else(|| preset("default").unwrap());
+        if let Err(error) = self.activate_profile(fallback) {
+            self.notice = format!("{}：{error}", self.tr("切换至预设失败"));
+            return;
+        }
+        if let Err(error) = delete_profile(&self.root, &previous.id) {
+            let _ = self.activate_profile(previous);
+            self.notice = format!("{}：{error}", self.tr("删除失败"));
+        } else {
+            self.profiles.retain(|profile| profile.id != previous.id);
+            self.notice = self.tr("已删除自定义方案").into();
+        }
+    }
+
+    fn update_agent(&mut self, request: Request) {
+        match agent_request(&request) {
+            Ok(response) => {
+                self.notice = if response.ok {
+                    String::new()
+                } else {
+                    response.message
+                };
+                if response.status.is_some() {
+                    self.agent = response.status;
+                }
+            }
+            Err(error) => {
+                self.notice = format!("{}：{error}", self.tr("后台未连接"));
+            }
+        }
+    }
+    fn retry_agent(&mut self, cx: &mut Context<Self>) {
+        self.notice = self.tr("正在恢复键位映射").into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async { activate_mapping() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(status) => {
+                        view.agent = Some(status);
+                        view.notice.clear();
+                    }
+                    Err(error) => {
+                        view.agent = None;
+                        view.notice = format!("{}：{error}", view.tr("键位映射恢复失败"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    fn close_window(&mut self, cx: &mut Context<Self>) -> bool {
+        if capselle_windows::settings_exit_requested() {
+            cx.quit();
+            return true;
+        }
+        if self.closing {
+            return true;
+        }
+        if self.dirty() {
+            self.cancel_recording();
+            self.profile_menu = false;
+            self.confirmation = Some(Confirmation::Close);
+            cx.notify();
+            return false;
+        }
+        self.closing = true;
+        self.capture_generation += 1;
+        let end_capture = self.recording.take().is_some();
+        if !self.settings.close_to_tray || end_capture {
+            if let Ok(executable) = std::env::current_exe() {
+                let mut command = std::process::Command::new(executable);
+                if end_capture {
+                    command.arg("--end-capture");
+                }
+                if !self.settings.close_to_tray {
+                    command.arg("--shutdown-agent");
+                }
+                let _ = command
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn();
+            }
+        }
+        cx.quit();
+        true
+    }
+
+    fn clear_binding(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.cancel_recording();
+        let mut candidate = self.displayed_profile().clone();
+        if let Some(binding) = candidate.binding_mut(id) {
+            binding.enabled = false;
+            self.stage(candidate);
+            cx.notify();
+        }
+    }
+
+    fn add_custom_mapping(&mut self, cx: &mut Context<Self>) {
+        let mut candidate = self.displayed_profile().clone();
+        self.cancel_recording();
+        let action = Action::SendKeys {
+            chords: vec![Chord::new("x", &[])],
+            repeat: 1,
+        };
+        let id = candidate.allocate_binding_id("caps", &action);
+        let Some(layer) = candidate.layers.iter_mut().find(|layer| layer.id == "caps") else {
+            return;
+        };
+        layer.bindings.push(Binding {
+            id,
+            trigger: vec![Chord::new("z", &[])],
+            action,
+            enabled: true,
+        });
+        self.stage(candidate);
+        cx.notify();
+    }
+
+    fn remove_custom_mapping(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.cancel_recording();
+        let mut candidate = self.displayed_profile().clone();
+        if let Some(layer) = candidate.layers.iter_mut().find(|layer| layer.id == "caps") {
+            layer.bindings.retain(|binding| binding.id != id);
+        }
+        self.stage(candidate);
+        cx.notify();
+    }
+
+    fn cancel_recording(&mut self) {
+        self.capture_generation += 1;
+        if self.recording.take().is_some() {
+            let _ = agent_request(&Request::EndCapture);
+        }
+    }
+
+    fn start_recording(&mut self, id: String, cx: &mut Context<Self>) {
+        self.cancel_recording();
+        let capture_binding = if id == "caps-key" {
+            "caps-key"
+        } else {
+            "draft-key"
+        }
+        .to_string();
+        match agent_request(&Request::BeginCapture {
+            binding: capture_binding,
+        }) {
+            Ok(response) if response.ok => {
+                self.recording = Some(id.clone());
+                self.notice.clear();
+            }
+            Ok(response) => {
+                self.notice = response.message;
+                cx.notify();
+                return;
+            }
+            Err(_) => {
+                self.notice = self.tr("映射后台暂不可用，请恢复连接后再录制按键").into();
+                cx.notify();
+                return;
+            }
+        }
+        let generation = self.capture_generation;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            // A recorder is bounded even if the Agent disconnects or stops responding.
+            for _ in 0..600 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                if !this
+                    .update(cx, |view, _| {
+                        view.capture_generation == generation && view.recording.is_some()
+                    })
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                let status = cx
+                    .background_executor()
+                    .spawn(async {
+                        agent_request(&Request::Status)
+                            .ok()
+                            .and_then(|response| response.status)
+                    })
+                    .await;
+                if let Some(status) = status {
+                    if let Some(captured) = status.captured {
+                        let _ = agent_request(&Request::EndCapture);
+                        let _ = this.update(cx, |view, cx| {
+                            if view.capture_generation == generation {
+                                view.finish_recording(
+                                    &id,
+                                    key_name(captured.scan_code),
+                                    captured.modifier_mask,
+                                    cx,
+                                );
+                            }
+                        });
+                        return;
+                    }
+                    if status.capture_cancelled {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let _ = this.update(cx, |view, cx| {
+                if view.capture_generation == generation {
+                    view.cancel_recording();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn finish_recording(&mut self, id: &str, key: String, mask: u16, cx: &mut Context<Self>) {
+        let mut modifiers = Vec::new();
+        for (generic, left, right, left_value, right_value, any) in [
+            (
+                1,
+                16,
+                32,
+                Modifier::LeftCtrl,
+                Modifier::RightCtrl,
+                Modifier::Ctrl,
+            ),
+            (
+                2,
+                64,
+                128,
+                Modifier::LeftShift,
+                Modifier::RightShift,
+                Modifier::Shift,
+            ),
+            (4, 256, 512, Modifier::Alt, Modifier::Alt, Modifier::Alt),
+            (
+                8,
+                1024,
+                2048,
+                Modifier::LeftWin,
+                Modifier::RightWin,
+                Modifier::Win,
+            ),
+        ] {
+            if generic == 4 {
+                if mask & (left | right | generic) != 0 {
+                    modifiers.push(Modifier::Alt);
+                }
+                continue;
+            }
+            if mask & left != 0 {
+                modifiers.push(left_value);
+            }
+            if mask & right != 0 {
+                modifiers.push(right_value);
+            }
+            if mask & (left | right) == 0 && mask & generic != 0 {
+                modifiers.push(any);
+            }
+        }
+        self.recording = None;
+        if let Some(binding_id) = id.strip_prefix("output:") {
+            let mut candidate = self.displayed_profile().clone();
+            if let Some(binding) = candidate.binding_mut(binding_id) {
+                if let Action::SendKeys { chords, .. } = &mut binding.action {
+                    if chords.is_empty() {
+                        chords.push(Chord::new(key, &modifiers));
+                    } else {
+                        chords[0] = Chord::new(key, &modifiers);
+                    }
+                }
+            }
+            self.stage(candidate);
+        } else {
+            match replace_recorded_chord(self.displayed_profile(), id, Chord::new(key, &modifiers))
+            {
+                Ok(candidate) => self.stage(candidate),
+                Err(error) => self.notice = error,
+            }
+        }
+        cx.notify();
+    }
+
+    fn history_action(&mut self, undo: bool, cx: &mut Context<Self>) {
+        self.cancel_recording();
+        if undo {
+            self.history.undo();
+        } else {
+            self.history.redo();
+        }
+        self.diagnostics = analyze(self.displayed_profile());
+        self.notice.clear();
+        cx.notify();
+    }
+
+    fn keyboard(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Confirmation::Rename(input)) = &self.confirmation {
+            if input.read(cx).composing() {
+                if matches!(event.keystroke.key.as_str(), "enter" | "escape" | "tab") {
+                    cx.stop_propagation();
+                }
+                return;
+            }
+            if event.keystroke.key == "enter" {
+                self.rename_current(window, cx);
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if event.keystroke.key == "escape" {
+            self.focus.focus(window, cx);
+            self.confirmation = None;
+            self.profile_menu = false;
+            self.language_menu = None;
+            self.cancel_recording();
+            cx.notify();
+        } else if event.keystroke.key == "tab" {
+            self.profile_menu = false;
+            self.language_menu = None;
+            if event.keystroke.modifiers.shift {
+                window.focus_prev(cx);
+            } else {
+                window.focus_next(cx);
+            }
+            cx.stop_propagation();
+            cx.notify();
+        } else if self.confirmation.is_some() {
+            return;
+        } else if event.keystroke.modifiers.control && event.keystroke.key == "s" {
+            self.save();
+            cx.notify();
+            cx.stop_propagation();
+        } else if let Some(index) = self.language_menu {
+            match event.keystroke.key.as_str() {
+                "up" => self.language_menu = Some(index.saturating_sub(1)),
+                "down" => self.language_menu = Some((index + 1).min(LANGUAGES.len() - 1)),
+                "enter" | "space" => self.set_language(LANGUAGES[index]),
+                _ => return,
+            }
+            cx.stop_propagation();
+            cx.notify();
+        } else if self.profile_menu {
+            match event.keystroke.key.as_str() {
+                "up" => self.profile_menu_index = self.profile_menu_index.saturating_sub(1),
+                "down" => {
+                    self.profile_menu_index =
+                        (self.profile_menu_index + 1).min(self.profiles.len().saturating_sub(1))
+                }
+                "enter" => {
+                    if let Some(profile) = self.profiles.get(self.profile_menu_index) {
+                        self.choose_profile(&profile.id.clone());
+                    }
+                }
+                _ => return,
+            }
+            cx.stop_propagation();
+            cx.notify();
+        } else if event.keystroke.modifiers.control
+            && event.keystroke.key == "z"
+            && self.page == Page::Keys
+        {
+            self.history_action(!event.keystroke.modifiers.shift, cx);
+        }
+    }
+    fn import_profile(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(self.tr("导入 Capselle 方案").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let imported = match receiver.await {
+                Ok(Ok(Some(paths))) => paths
+                    .first()
+                    .cloned()
+                    .map(|path| std::fs::read_to_string(path).map_err(|error| error.to_string())),
+                Ok(Ok(None)) => None,
+                Ok(Err(error)) => Some(Err(error.to_string())),
+                Err(error) => Some(Err(error.to_string())),
+            };
+            if let Some(result) = imported {
+                let _ = this.update(cx, move |view, cx| {
+                    match result.and_then(|text| import_toml(&text, view.language)) {
+                        Ok(mut profile) => {
+                            if view.dirty() {
+                                view.notice = view.tr("请先保存或放弃当前修改").into();
+                            } else {
+                                profile.name =
+                                    unique_name(&profile.name, &view.profiles, view.language);
+                                if let Err(error) = view.persist_profile(profile) {
+                                    view.notice = format!("{}：{error}", view.tr("导入失败"));
+                                }
+                            }
+                            cx.notify();
+                        }
+                        Err(error) => {
+                            view.notice = format!("{}：{error}", view.tr("导入失败"));
+                            cx.notify();
+                        }
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn export_profile(&mut self, cx: &mut Context<Self>) {
+        let (name, text) = match export_toml(&self.profile, &self.profiles, self.language) {
+            Ok(export) => export,
+            Err(error) => {
+                self.notice = format!("{}：{error}", self.tr("导出失败"));
+                cx.notify();
+                return;
+            }
+        };
+        let root = self.root.clone();
+        let receiver = cx.prompt_for_new_path(&root, Some(&name));
+        cx.spawn(async move |this, cx| {
+            let result = match receiver.await {
+                Ok(Ok(Some(path))) => std::fs::write(path, text)
+                    .map_err(|error| error.to_string())
+                    .map(|_| ()),
+                Ok(Ok(None)) => return,
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = this.update(cx, move |view, cx| {
+                view.notice = result
+                    .map(|_| view.tr("方案已导出").into())
+                    .unwrap_or_else(|error| format!("{}：{error}", view.tr("导出失败")));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn button(
+        &self,
+        id: impl Into<gpui::ElementId>,
+        label: impl Into<SharedString>,
+        tone: ButtonTone,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + Copy + 'static,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let p = self.palette();
+        let label = label.into();
+        let (background, foreground) = match tone {
+            ButtonTone::Primary => (rgb(p.accent), p.accent_text),
+            ButtonTone::Selected => (rgba(p.accent_soft), p.accent_ink),
+            ButtonTone::Normal => (rgba(p.surface_alt), p.text),
+            ButtonTone::Destructive => (rgba(p.surface_alt), p.danger),
+        };
+        div()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .focusable()
+            .tab_stop(self.confirmation.is_none())
+            .px_3()
+            .h(px(32.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(9.))
+            .border_1()
+            .border_color(rgba(p.border))
+            .text_sm()
+            .flex_shrink_0()
+            .bg(background)
+            .text_color(rgb(foreground))
+            .cursor_pointer()
+            .hover(move |s| match tone {
+                ButtonTone::Primary | ButtonTone::Selected => s.border_color(rgb(p.accent)),
+                _ => s.bg(rgba(p.hover)),
+            })
+            .active(move |s| s.border_color(rgb(p.accent_ink)))
+            .focus_visible(move |s| s.border_color(rgb(p.accent)))
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.focus.focus(window, cx);
+                action(view, window, cx);
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    view.focus.focus(window, cx);
+                    action(view, window, cx);
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }))
+            .child(label)
+    }
+
+    fn switch_row(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        on: bool,
+        action: impl Fn(&mut Self, &mut Context<Self>) + Copy + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.palette();
+        div()
+            .id(id)
+            .role(Role::Switch)
+            .aria_label(label)
+            .aria_toggled(if on {
+                gpui::Toggled::True
+            } else {
+                gpui::Toggled::False
+            })
+            .focusable()
+            .tab_stop(self.confirmation.is_none())
+            .w_full()
+            .min_h(px(58.))
+            .py_3()
+            .px_4()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .cursor_pointer()
+            .hover(move |s| s.bg(rgba(p.hover)))
+            .focus_visible(move |s| s.bg(rgba(p.accent_soft)))
+            .on_click(cx.listener(move |view, _, _, cx| {
+                action(view, cx);
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    action(view, cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .child(div().flex_1().min_w(px(0.)).text_sm().child(label))
+            .child(
+                div()
+                    .id(format!("{id}-track"))
+                    .relative()
+                    .w(px(40.))
+                    .h(px(24.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .child(
+                        div()
+                            .id(format!("{id}-thumb"))
+                            .absolute()
+                            .top(px(3.))
+                            .size(px(18.))
+                            .rounded_full()
+                            .bg(rgb(0xFFFFFF))
+                            .with_spring(
+                                "thumb-position",
+                                self.spring().to(px(if on { 19. } else { 3. })),
+                                |s, x| s.left(x),
+                            ),
+                    )
+                    .with_spring(
+                        "track-color",
+                        self.spring().to(if on { 1.0f32 } else { 0.0f32 }),
+                        move |s, t| s.bg(blend(p.switch_off, (p.accent << 8) | 0xFF, t)),
+                    ),
+            )
+    }
+
+    fn segmented(
+        &self,
+        id: &'static str,
+        choices: &'static [(&'static str, &'static str)],
+        value: &str,
+        width: f32,
+        enabled: bool,
+        action: fn(&mut Self, &str, &mut Context<Self>),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let p = self.palette();
+        let index = choices
+            .iter()
+            .position(|(key, _)| *key == value)
+            .unwrap_or(0);
+        let mut group = div()
+            .id(id)
+            .relative()
+            .flex()
+            .flex_shrink_0()
+            .p(px(3.))
+            .h(px(34.))
+            .rounded(px(10.))
+            .bg(rgba(p.surface_alt))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(3.))
+                    .h(px(28.))
+                    .w(px(width))
+                    .rounded(px(8.))
+                    .bg(rgba(p.surface))
+                    .border_1()
+                    .border_color(rgba(p.border))
+                    .with_spring(
+                        "segment-slider",
+                        self.spring()
+                            .with_epsilon(0.15)
+                            .to(px(3. + index as f32 * width)),
+                        |s, x| s.left(x),
+                    ),
+            );
+        for &(key, label) in choices {
+            group = group.child(
+                div()
+                    .id(format!("{id}-{key}"))
+                    .role(Role::RadioButton)
+                    .aria_label(tr(self.language, label))
+                    .aria_selected(key == value)
+                    .tab_stop(enabled && self.confirmation.is_none())
+                    .w(px(width))
+                    .h(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(8.))
+                    .text_xs()
+                    .text_color(rgb(if key == value { p.text } else { p.muted }))
+                    .when(enabled, |s| {
+                        s.focusable()
+                            .cursor_pointer()
+                            .hover(move |s| s.text_color(rgb(p.accent_ink)))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                action(view, key, cx);
+                                cx.notify();
+                            }))
+                            .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                    action(view, key, cx);
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            }))
+                    })
+                    .child(tr(self.language, label)),
+            );
+        }
+        group
+    }
+
+    fn language_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        let current = LANGUAGES
+            .iter()
+            .position(|language| *language == self.language)
+            .unwrap_or(0);
+        let expanded = self.language_menu.is_some();
+        let mut menu = div().p_1().flex().flex_col();
+        if expanded {
+            for (index, &language) in LANGUAGES.iter().enumerate() {
+                let label = language_label(language, self.system_language);
+                menu = menu.child(
+                    div()
+                        .id(("language-option", index))
+                        .role(Role::ListBoxOption)
+                        .aria_label(label)
+                        .aria_selected(index == current)
+                        .min_h(px(34.))
+                        .py_1()
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .rounded(px(8.))
+                        .text_sm()
+                        .bg(rgba(if self.language_menu == Some(index) {
+                            p.accent_soft
+                        } else {
+                            0
+                        }))
+                        .hover(move |s| s.bg(rgba(p.hover)))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.set_language(language);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
+                        .child(div().flex_1().min_w(px(0.)).child(label))
+                        .child(if index == current { "✓" } else { "" }),
+                );
+            }
+        }
+        div()
+            .id("language-picker")
+            .relative()
+            .w(px(232.))
+            .max_w_full()
+            .h(px(34.))
+            .flex_shrink_0()
+            .child(
+                deferred(
+                    div()
+                        .id("language-picker-owner")
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w_full()
+                        .occlude()
+                        .overflow_hidden()
+                        .on_mouse_down_out(cx.listener(|view, _, _, cx| {
+                            if view.language_menu.take().is_some() {
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .id("language-picker-button")
+                                .role(Role::ComboBox)
+                                .aria_label(self.tr("语言"))
+                                .aria_expanded(expanded)
+                                .focusable()
+                                .tab_stop(self.confirmation.is_none())
+                                .h(px(34.))
+                                .px_3()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .rounded(px(9.))
+                                .border_1()
+                                .border_color(rgba(p.border))
+                                .bg(rgba(p.surface_alt))
+                                .text_sm()
+                                .cursor_pointer()
+                                .hover(move |s| s.border_color(rgb(p.accent)))
+                                .focus_visible(move |s| s.border_color(rgb(p.accent)))
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.language_menu =
+                                        if expanded { None } else { Some(current) };
+                                    view.focus.focus(window, cx);
+                                    cx.notify();
+                                }))
+                                .on_key_down(cx.listener(
+                                    move |view, event: &KeyDownEvent, window, cx| {
+                                        if matches!(
+                                            event.keystroke.key.as_str(),
+                                            "enter" | "space" | "down"
+                                        ) {
+                                            view.language_menu = Some(current);
+                                            view.focus.focus(window, cx);
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                                .child(language_label(self.language, self.system_language))
+                                .child(icon("\u{E70D}", 11.)),
+                        )
+                        .when(expanded, |s| {
+                            s.child(
+                                surface(p)
+                                    .id("language-options")
+                                    .role(Role::ListBox)
+                                    .aria_label(self.tr("语言"))
+                                    .absolute()
+                                    .top(px(40.))
+                                    .w_full()
+                                    .child(menu),
+                            )
+                        })
+                        .with_spring(
+                            "language-reveal",
+                            self.spring().with_epsilon(0.15).to(if expanded {
+                                40. + 34. * LANGUAGES.len() as f32 + 10.
+                            } else {
+                                34.0
+                            }),
+                            |s, height| s.h(px(height.max(34.))),
+                        ),
+                )
+                .with_priority(2),
+            )
+    }
+
+    fn close_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        div()
+            .id("window-close")
+            .role(Role::Button)
+            .aria_label(self.tr("关闭窗口"))
+            .focusable()
+            .tab_stop(self.confirmation.is_none())
+            .w(px(44.))
+            .h(px(36.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(8.))
+            .text_size(px(21.))
+            .text_color(rgb(p.muted))
+            .cursor_pointer()
+            .focus_visible(move |style| style.bg(rgba(p.accent_soft)))
+            .hover(|style| style.bg(rgb(0xC42B3C)).text_color(rgb(0xFFFFFF)))
+            .active(|style| style.bg(rgb(0xA32131)))
+            .on_click(cx.listener(|view, _, window, cx| {
+                view.focus.focus(window, cx);
+                view.close_window(cx);
+            }))
+            .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    view.focus.focus(window, cx);
+                    view.close_window(cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(icon("\u{E8BB}", 13.))
+    }
+
+    fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        let mut nav = div()
+            .id("navigation")
+            .relative()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .h(px(40.))
+                    .rounded(px(12.))
+                    .bg(rgba(p.accent_soft))
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(px(12.))
+                            .w(px(3.))
+                            .h(px(16.))
+                            .rounded_full()
+                            .bg(rgb(p.accent)),
+                    )
+                    .with_spring(
+                        "navigation-highlight",
+                        self.spring()
+                            .with_epsilon(0.15)
+                            .to(px(self.page.index() as f32 * 44.)),
+                        |s, y| s.top(y),
+                    ),
+            );
+        for page in [Page::Home, Page::Keys, Page::Settings] {
+            let selected = page == self.page;
+            nav = nav.child(
+                div()
+                    .id(format!("nav-{}", page.index()))
+                    .role(Role::Button)
+                    .aria_label(page.label(self.language))
+                    .aria_selected(selected)
+                    .focusable()
+                    .tab_stop(self.confirmation.is_none())
+                    .h(px(40.))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_3()
+                    .rounded_lg()
+                    .cursor_pointer()
+                    .text_sm()
+                    .text_color(rgb(if selected { p.accent_ink } else { p.muted }))
+                    .hover(move |s| {
+                        s.bg(if selected {
+                            rgba(p.accent_soft)
+                        } else {
+                            rgba(p.hover)
+                        })
+                        .text_color(rgb(if selected {
+                            p.accent_ink
+                        } else {
+                            p.muted
+                        }))
+                    })
+                    .on_click(cx.listener(move |view, _, _, cx| view.navigate(page, cx)))
+                    .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            view.navigate(page, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .focus_visible(move |s| s.bg(rgba(p.accent_soft)))
+                    .child(icon(page.icon(), 17.))
+                    .child(page.label(self.language)),
+            );
+        }
+        div()
+            .w(px(184.))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .px_3()
+            .py_4()
+            .bg(rgba(p.sidebar))
+            .border_r_1()
+            .border_color(rgba(p.border))
+            .child(
+                div()
+                    .id("window-brand")
+                    .h(px(48.))
+                    .px_2()
+                    .mb_4()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(gpui::img(logo_image()).size(px(32.)))
+                    .child(
+                        div()
+                            .text_size(px(18.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Capselle"),
+                    ),
+            )
+            .child(nav)
+            .child(div().flex_1())
+            .child(self.mapping_status())
+    }
+
+    fn mapping_status(&self) -> impl IntoElement {
+        let p = self.palette();
+        let (message, color) = match &self.agent {
+            Some(status) if status.paused => (self.tr("映射已暂停"), p.muted),
+            Some(status) if status.running => (self.tr("映射运行中"), p.success),
+            _ => (self.tr("后台未连接"), p.danger),
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .child(div().size(px(8.)).rounded_full().bg(rgb(color)))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(rgb(p.text))
+                    .child(message),
+            )
+    }
+
+    fn home(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        let profile = &self.profile;
+        let mut overview = div().flex().flex_col().gap_5();
+        if self.agent.as_ref().is_none_or(|s| s.paused) {
+            let paused = self.agent.is_some();
+            let state_color = if paused { p.muted } else { p.danger };
+            overview = overview.child(
+                surface(p)
+                    .px_4()
+                    .py_3()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_sm()
+                            .text_color(rgb(state_color))
+                            .child(div().size(px(8.)).rounded_full().bg(rgb(state_color)))
+                            .child(if paused {
+                                self.tr("键位映射已暂停").to_string()
+                            } else {
+                                self.tr("无法连接键位映射服务").into()
+                            }),
+                    )
+                    .child(self.button(
+                        "resume-mapping",
+                        if paused {
+                            self.tr("恢复映射")
+                        } else {
+                            self.tr("重新连接")
+                        },
+                        ButtonTone::Primary,
+                        move |view, _, cx| {
+                            if paused {
+                                view.update_agent(Request::Resume);
+                                cx.notify();
+                            } else {
+                                view.retry_agent(cx);
+                            }
+                        },
+                        cx,
+                    )),
+            );
+        }
+        let summary = div()
+            .flex()
+            .items_center()
+            .gap_4()
+            .pb_1()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .text_color(rgb(p.muted))
+                            .child(self.tr("当前方案")),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(22.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(profile_display_name(profile, &self.profiles, self.language)),
+                    ),
+            )
+            .child(self.button(
+                "home-edit",
+                self.tr("编辑键位"),
+                ButtonTone::Primary,
+                |view, _, cx| view.navigate(Page::Keys, cx),
+                cx,
+            ));
+        let mut pads = div().flex().gap_4();
+        let caps_key = key_display(&profile.caps.physical_key, self.language);
+        for (group, title) in [
+            ("cursor", self.tr("移动光标")),
+            ("selection", self.tr("选择文字")),
+        ] {
+            let keys = ["up", "left", "down", "right"]
+                .map(|dir| action_key(profile, &format!("{group}.{dir}"), self.language));
+            pads = pads.child(
+                surface(p)
+                    .flex_1()
+                    .min_w(px(0.))
+                    .p_5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(section_title(title, p))
+                            .child(modifier_hint(self.tr("按住"), caps_key.clone(), p)),
+                    )
+                    .child(keypad(keys, p)),
+            );
+        }
+        let mut rows = surface(p);
+        for (index, (label, id)) in [
+            (self.tr("行首"), "cursor.line.start"),
+            (self.tr("行尾"), "cursor.line.end"),
+            (self.tr("选择当前行"), "selection.current.line"),
+            (self.tr("换行"), "edit.enter"),
+            (self.tr("在下方插入新行"), "edit.line_below"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let shortcut = primary_binding(profile, id)
+                .map(|binding| shortcut_label(binding, self.language))
+                .unwrap_or_else(|| self.tr("未设置").into());
+            rows = rows.child(info_row(label, &shortcut, p, index > 0));
+        }
+        overview
+            .child(summary)
+            .child(pads)
+            .child(group(self.tr("常用操作"), rows, p))
+    }
+
+    fn profile_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        let menu_height = (self.profiles.len() as f32 * 38. + 8.).min(274.);
+        let mut menu = div()
+            .id("profile-options")
+            .role(Role::ListBox)
+            .aria_label(self.tr("方案列表"))
+            .p_1()
+            .flex()
+            .flex_col();
+        for (index, profile) in self.profiles.iter().enumerate() {
+            let id = profile.id.clone();
+            let chosen = self.profile.id == id;
+            let highlighted = index == self.profile_menu_index;
+            menu = menu.child(
+                div()
+                    .id(format!("profile-option-{index}"))
+                    .role(Role::ListBoxOption)
+                    .aria_label(profile.name.clone())
+                    .aria_selected(chosen)
+                    .h(px(38.))
+                    .flex_shrink_0()
+                    .px_3()
+                    .rounded_md()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .text_sm()
+                    .bg(rgba(if highlighted { p.accent_soft } else { 0 }))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(rgba(p.hover)))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.choose_profile(&id);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .child(div().flex_1().truncate().child(profile_display_name(
+                        profile,
+                        &self.profiles,
+                        self.language,
+                    )))
+                    .child(div().text_color(rgb(p.accent_ink)).child(if chosen {
+                        "✓"
+                    } else {
+                        ""
+                    })),
+            );
+        }
+        div()
+            .id("profile-picker")
+            .relative()
+            .w(px(240.))
+            .h(px(38.))
+            .flex_shrink_0()
+            .child(
+                deferred(
+                    // The owner bounds include both the trigger and the menu. A
+                    // 38px trigger-only outside listener dismissed the popup during
+                    // mouse-down, before a menu option could receive mouse-up.
+                    div()
+                        .id("profile-picker-owner")
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .occlude()
+                        .on_mouse_down_out(cx.listener(|view, _, _, cx| {
+                            if view.profile_menu {
+                                view.profile_menu = false;
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .id("profile-picker-button")
+                                .role(Role::ComboBox)
+                                .aria_label(self.tr("键位方案"))
+                                .aria_expanded(self.profile_menu)
+                                .focusable()
+                                .tab_stop(self.confirmation.is_none())
+                                .h(px(38.))
+                                .px_3()
+                                .rounded_lg()
+                                .border_1()
+                                .border_color(rgba(p.border))
+                                .bg(rgba(p.surface))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .text_sm()
+                                .cursor_pointer()
+                                .hover(move |s| s.border_color(rgb(p.accent)))
+                                .focus_visible(move |s| s.border_color(rgb(p.accent)))
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.refresh_profile_menu();
+                                    view.profile_menu = !view.profile_menu;
+                                    view.focus.focus(window, cx);
+                                    cx.notify();
+                                }))
+                                .on_key_down(cx.listener(
+                                    |view, event: &KeyDownEvent, window, cx| {
+                                        if matches!(
+                                            event.keystroke.key.as_str(),
+                                            "enter" | "space" | "down"
+                                        ) {
+                                            view.refresh_profile_menu();
+                                            view.profile_menu = true;
+                                            view.focus.focus(window, cx);
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }
+                                    },
+                                ))
+                                .child(div().flex_1().truncate().child(profile_display_name(
+                                    &self.profile,
+                                    &self.profiles,
+                                    self.language,
+                                )))
+                                .child(icon("\u{E70D}", 11.)),
+                        )
+                        .child(
+                            div()
+                                .id("profile-popup")
+                                .absolute()
+                                .top(px(44.))
+                                .left_0()
+                                .w_full()
+                                .overflow_hidden()
+                                .rounded_lg()
+                                .bg(if self.dark_theme() {
+                                    rgb(0x272A35)
+                                } else {
+                                    rgb(0xFAFBFF)
+                                })
+                                .when(self.profile_menu, |s| {
+                                    s.border_1().border_color(rgba(p.border))
+                                })
+                                .child(
+                                    div()
+                                        .id("profile-popup-scroll")
+                                        .h(px(menu_height))
+                                        .overflow_y_scroll()
+                                        .child(menu),
+                                )
+                                .h(px(menu_height)),
+                        )
+                        .with_spring(
+                            "profile-reveal",
+                            self.spring().with_epsilon(0.15).to(if self.profile_menu {
+                                menu_height + 6.
+                            } else {
+                                0.0
+                            }),
+                            |s, extra_height| s.h(px(38. + extra_height.max(0.))),
+                        ),
+                )
+                .with_priority(2),
+            )
+    }
+
+    fn editor_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut tabs = div().flex().flex_wrap().items_center().gap_1().py_3();
+        for category in [
+            Category::Cursor,
+            Category::Selection,
+            Category::Edit,
+            Category::Custom,
+        ] {
+            tabs = tabs.child(self.button(
+                format!("category-{}", category.as_str()),
+                category.label(self.language),
+                if self.category == category {
+                    ButtonTone::Selected
+                } else {
+                    ButtonTone::Normal
+                },
+                move |view, _, cx| {
+                    view.category = category;
+                    view.cancel_recording();
+                    cx.notify();
+                },
+                cx,
+            ));
+        }
+        if self.category == Category::Custom {
+            tabs = tabs.child(div().flex_1()).child(self.button(
+                "add-custom-mapping",
+                self.tr("新增映射"),
+                ButtonTone::Normal,
+                |view, _, cx| view.add_custom_mapping(cx),
+                cx,
+            ));
+        }
+        let mut tools = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(self.profile_picker(cx));
+        if self.dirty() {
+            tools = tools
+                .child(div().flex_1())
+                .child(self.button(
+                    "undo",
+                    self.tr("撤销"),
+                    ButtonTone::Normal,
+                    |view, _, cx| view.history_action(true, cx),
+                    cx,
+                ))
+                .child(self.button(
+                    "redo",
+                    self.tr("重做"),
+                    ButtonTone::Normal,
+                    |view, _, cx| view.history_action(false, cx),
+                    cx,
+                ));
+        } else {
+            if self.history.can_redo() {
+                tools = tools.child(self.button(
+                    "redo",
+                    self.tr("重做"),
+                    ButtonTone::Normal,
+                    |view, _, cx| view.history_action(false, cx),
+                    cx,
+                ));
+            }
+            tools = tools
+                .child(self.button(
+                    "profile-import",
+                    self.tr("导入"),
+                    ButtonTone::Normal,
+                    |view, _, cx| view.import_profile(cx),
+                    cx,
+                ))
+                .child(self.button(
+                    "profile-export",
+                    self.tr("导出"),
+                    ButtonTone::Normal,
+                    |view, _, cx| view.export_profile(cx),
+                    cx,
+                ))
+                .child(div().flex_1());
+            if self.profile.kind == ProfileKind::Custom {
+                tools = tools
+                    .child(self.button(
+                        "rename-profile",
+                        self.tr("重命名"),
+                        ButtonTone::Normal,
+                        Self::begin_rename,
+                        cx,
+                    ))
+                    .child(self.button(
+                        "restore-profile",
+                        self.tr("切回预设"),
+                        ButtonTone::Normal,
+                        |view, _, cx| {
+                            let source = view
+                                .profile
+                                .based_on
+                                .clone()
+                                .filter(|id| preset(id).is_ok())
+                                .unwrap_or_else(|| "builtin.default".into());
+                            view.choose_profile(&source);
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+                    .child(self.button(
+                        "delete-profile",
+                        self.tr("删除方案"),
+                        ButtonTone::Destructive,
+                        |view, _, cx| {
+                            view.cancel_recording();
+                            view.profile_menu = false;
+                            view.confirmation = Some(Confirmation::Delete);
+                            cx.notify();
+                        },
+                        cx,
+                    ));
+            }
+        }
+        div()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .child(tools)
+            .child(tabs)
+    }
+
+    fn draft_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        let blocked = self
+            .diagnostics
+            .iter()
+            .any(|item| item.severity == Severity::Error);
+        let label = if blocked {
+            self.tr("方案存在冲突，请先修复标红的按键")
+        } else if self.profile.kind == ProfileKind::Builtin {
+            self.tr("将另存为自定义方案")
+        } else {
+            self.tr("键位修改尚未保存")
+        };
+        div()
+            .min_h(px(60.))
+            .py_2()
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(rgba(p.border))
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .text_sm()
+                    .text_color(rgb(if blocked { p.danger } else { p.muted }))
+                    .child(label),
+            )
+            .child(self.button(
+                "discard-draft",
+                self.tr("放弃修改"),
+                ButtonTone::Normal,
+                |view, _, cx| {
+                    view.discard();
+                    cx.notify();
+                },
+                cx,
+            ))
+            .child(self.button(
+                "save-profile",
+                self.tr("保存"),
+                ButtonTone::Primary,
+                |view, _, cx| {
+                    view.save();
+                    cx.notify();
+                },
+                cx,
+            ))
+    }
+
+    fn confirm(&self, kind: Confirmation, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        let (title, body): (String, gpui::AnyElement) = match &kind {
+            Confirmation::Rename(input) => (
+                self.tr("重命名方案").into(),
+                input.clone().into_any_element(),
+            ),
+            Confirmation::Delete => (
+                self.tr("删除「{}」？").replace(
+                    "{}",
+                    &profile_display_name(&self.profile, &self.profiles, self.language),
+                ),
+                div()
+                    .text_sm()
+                    .text_color(rgb(p.muted))
+                    .child(self.tr("删除后将切回内置预设。"))
+                    .into_any_element(),
+            ),
+            Confirmation::Close => (
+                self.tr("保存键位修改？").into(),
+                div()
+                    .text_sm()
+                    .text_color(rgb(p.muted))
+                    .child(self.tr("关闭前可以保存修改，也可以放弃本次编辑。"))
+                    .into_any_element(),
+            ),
+        };
+        let mut actions = div().flex().justify_end().gap_2().child(
+            self.button(
+                "cancel-confirmation",
+                self.tr("取消"),
+                ButtonTone::Normal,
+                |view, _, cx| {
+                    view.confirmation = None;
+                    cx.notify();
+                },
+                cx,
+            )
+            .tab_stop(true),
+        );
+        if matches!(kind, Confirmation::Rename(_)) {
+            actions = actions.child(
+                self.button(
+                    "confirm-rename",
+                    self.tr("保存"),
+                    ButtonTone::Primary,
+                    Self::rename_current,
+                    cx,
+                )
+                .tab_stop(true),
+            );
+        } else if kind == Confirmation::Delete {
+            actions = actions.child(
+                self.button(
+                    "confirm-delete",
+                    self.tr("确认删除"),
+                    ButtonTone::Destructive,
+                    |view, _, cx| {
+                        view.delete_current();
+                        cx.notify();
+                    },
+                    cx,
+                )
+                .tab_stop(true),
+            );
+        } else {
+            actions = actions
+                .child(
+                    self.button(
+                        "discard-close",
+                        self.tr("放弃并关闭"),
+                        ButtonTone::Destructive,
+                        |view, _, cx| {
+                            view.discard();
+                            view.close_window(cx);
+                        },
+                        cx,
+                    )
+                    .tab_stop(true),
+                )
+                .child(
+                    self.button(
+                        "save-close",
+                        self.tr("保存并关闭"),
+                        ButtonTone::Primary,
+                        |view, _, cx| {
+                            view.confirmation = None;
+                            view.save();
+                            if !view.dirty() {
+                                view.close_window(cx);
+                            } else {
+                                cx.notify();
+                            }
+                        },
+                        cx,
+                    )
+                    .tab_stop(true),
+                );
+        }
+        div()
+            .id("confirmation")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+                window.prevent_default()
+            })
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(rgba(if self.dark_theme() {
+                0x00000066
+            } else {
+                0x16182538
+            }))
+            .child(
+                surface(p)
+                    .id("dialog")
+                    .role(Role::Dialog)
+                    .aria_label(title.clone())
+                    .shadow_lg()
+                    .w(px(460.))
+                    .p_5()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_lg()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(body)
+                    .child(actions),
+            )
+    }
+
+    fn key_rows(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        let profile = self.displayed_profile();
+        let diagnostics = &self.diagnostics;
+        if self.category == Category::Custom {
+            let list = surface(p).id("custom-mapping-list").flex().flex_col();
+            let mut rows = div().flex().flex_col();
+            let mappings = profile
+                .layers
+                .iter()
+                .find(|layer| layer.id == "caps")
+                .into_iter()
+                .flat_map(|layer| &layer.bindings)
+                .filter(|binding| matches!(binding.action, Action::SendKeys { .. }))
+                .collect::<Vec<_>>();
+            if mappings.is_empty() {
+                rows = rows.child(
+                    div()
+                        .px_4()
+                        .py_5()
+                        .text_sm()
+                        .text_color(rgb(p.muted))
+                        .child(self.tr(
+                            "还没有自定义映射。新增一条后，分别录制 Caps 触发键和输出组合键。",
+                        )),
+                );
+            }
+            for (index, binding) in mappings.iter().enumerate() {
+                let id = binding.id.clone();
+                let trigger = binding
+                    .trigger
+                    .iter()
+                    .map(|chord| chord_label(chord, self.language))
+                    .collect::<Vec<_>>()
+                    .join(" → ");
+                let output = match &binding.action {
+                    Action::SendKeys { chords, .. } => chords
+                        .first()
+                        .map(|chord| chord_label(chord, self.language))
+                        .unwrap_or_else(|| self.tr("未设置").into()),
+                    _ => unreachable!(),
+                };
+                let trigger_id = binding.id.clone();
+                let output_id = format!("output:{}", binding.id);
+                let trigger_recording = self.recording.as_deref() == Some(trigger_id.as_str());
+                let output_recording = self.recording.as_deref() == Some(output_id.as_str());
+                let diagnostics = diagnostics
+                    .iter()
+                    .filter(|diagnostic| diagnostic.sources.iter().any(|s| s.binding == binding.id))
+                    .map(|diagnostic| match diagnostic.code.as_str() {
+                        "duplicate" | "duplicate_binding" | "ambiguous_chord" => {
+                            self.tr("触发键与现有绑定冲突")
+                        }
+                        "sequence_prefix" => self.tr("触发键与序列前缀冲突"),
+                        "reserved" | "system_reserved" | "reserved_system" => {
+                            self.tr("Windows 保留组合键")
+                        }
+                        _ => diagnostic.message.as_str(),
+                    })
+                    .collect::<Vec<_>>();
+                let mut row = div()
+                    .px_4()
+                    .py_3()
+                    .min_h(px(58.))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .when(index > 0, |s| s.border_t_1().border_color(rgba(p.border)))
+                    .child(div().flex_1().text_sm().child(format!(
+                        "{} {}",
+                        self.tr("映射"),
+                        index + 1
+                    )));
+                for (label, value, recording, target) in [
+                    ("Caps +", trigger, trigger_recording, trigger_id),
+                    (self.tr("输出"), output, output_recording, output_id),
+                ] {
+                    let target_id = target.clone();
+                    row = row.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_xs().text_color(rgb(p.muted)).child(label))
+                            .child(
+                                div()
+                                    .id(format!("record-map-{target_id}"))
+                                    .role(Role::Button)
+                                    .aria_label(if label == self.tr("输出") {
+                                        self.tr("录制映射输出组合键")
+                                    } else {
+                                        self.tr("录制 Caps 触发组合键")
+                                    })
+                                    .focusable()
+                                    .tab_stop(self.confirmation.is_none())
+                                    .min_w(px(112.))
+                                    .h(px(30.))
+                                    .px_3()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgba(if recording {
+                                        with_alpha(p.accent, 255)
+                                    } else {
+                                        p.border
+                                    }))
+                                    .bg(rgba(if recording {
+                                        p.accent_soft
+                                    } else {
+                                        p.surface_alt
+                                    }))
+                                    .text_sm()
+                                    .text_color(rgb(if recording { p.accent_ink } else { p.text }))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        if recording {
+                                            view.cancel_recording();
+                                            cx.notify();
+                                        } else {
+                                            view.start_recording(target_id.clone(), cx);
+                                        }
+                                    }))
+                                    .child(if recording {
+                                        self.tr("按下组合键 · Esc 取消").into()
+                                    } else {
+                                        value
+                                    }),
+                            ),
+                    );
+                }
+                row = row.child(
+                    div()
+                        .id(format!("remove-map-{}", binding.id))
+                        .role(Role::Button)
+                        .aria_label(self.tr("删除自定义映射"))
+                        .size(px(24.))
+                        .rounded_full()
+                        .text_color(rgb(p.muted))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgba(p.hover)))
+                        .on_click(
+                            cx.listener(move |view, _, _, cx| view.remove_custom_mapping(&id, cx)),
+                        )
+                        .child(icon("\u{EA39}", 15.)),
+                );
+                if !diagnostics.is_empty() {
+                    row = row.child(
+                        div()
+                            .w_full()
+                            .text_xs()
+                            .text_color(rgb(p.danger))
+                            .child(diagnostics.join(" · ")),
+                    );
+                }
+                rows = rows.child(row);
+            }
+            return list.child(rows).into_any_element();
+        }
+        let mut list = surface(p).id("key-list").flex().flex_col();
+        for (index, item) in self
+            .actions
+            .iter()
+            .filter(|a| a.category == self.category.as_str())
+            .enumerate()
+        {
+            let bindings = profile
+                .layers
+                .iter()
+                .flat_map(|l| &l.bindings)
+                .filter(|b| matches!(&b.action, Action::Builtin { id } if id == &item.id))
+                .collect::<Vec<_>>();
+            let mut shortcuts = div().flex().flex_col().gap_2().flex_1().items_end();
+            for binding in bindings {
+                let binding_id = binding.id.clone();
+                let target = binding_id.clone();
+                let recording = self.recording.as_deref() == Some(binding_id.as_str());
+                let mut binding_view = div().flex().flex_col().items_end().gap_1();
+                let label = if recording {
+                    self.tr("按下组合键 · Esc 取消").into()
+                } else {
+                    if binding.enabled {
+                        shortcut_label(binding, self.language)
+                    } else {
+                        self.tr("未设置").into()
+                    }
+                };
+                let mut controls = div().flex().items_center().gap_1().child(
+                    div()
+                        .id(format!("record-{binding_id}"))
+                        .role(Role::Button)
+                        .aria_label(format!("{} {}", self.tr("修改"), item.name))
+                        .focusable()
+                        .tab_stop(self.confirmation.is_none())
+                        .min_w(px(112.))
+                        .h(px(30.))
+                        .px_3()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgba(if recording {
+                            (p.accent << 8) | 0xFF
+                        } else {
+                            p.border
+                        }))
+                        .bg(rgba(if recording {
+                            p.accent_soft
+                        } else {
+                            p.surface_alt
+                        }))
+                        .text_sm()
+                        .text_color(rgb(if recording { p.accent_ink } else { p.text }))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.border_color(rgb(p.accent)).bg(rgba(p.accent_soft)))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if recording {
+                                view.cancel_recording();
+                                cx.notify();
+                            } else {
+                                view.start_recording(target.clone(), cx);
+                            }
+                        }))
+                        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                view.start_recording(binding_id.clone(), cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .child(label),
+                );
+                if binding.enabled {
+                    let action = binding.id.clone();
+                    controls = controls.child(
+                        div()
+                            .id(format!("clear-{}", binding.id))
+                            .role(Role::Button)
+                            .aria_label(format!("{} {}", self.tr("清除快捷键"), item.name))
+                            .focusable()
+                            .tab_stop(self.confirmation.is_none())
+                            .size(px(24.))
+                            .rounded_full()
+                            .text_color(rgb(p.muted))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgba(p.hover)).text_color(rgb(p.text)))
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.focus.focus(window, cx);
+                                view.clear_binding(&action, cx)
+                            }))
+                            .on_key_down(cx.listener({
+                                let action = binding.id.clone();
+                                move |view, event: &KeyDownEvent, window, cx| {
+                                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                        view.focus.focus(window, cx);
+                                        view.clear_binding(&action, cx);
+                                        cx.stop_propagation();
+                                    }
+                                }
+                            }))
+                            .child(icon("\u{EA39}", 15.)),
+                    );
+                } else {
+                    controls = controls.child(div().size(px(24.)));
+                }
+                binding_view = binding_view.child(controls);
+                for diagnostic in diagnostics
+                    .iter()
+                    .filter(|d| d.sources.iter().any(|s| s.binding == binding.id))
+                {
+                    let others = diagnostic
+                        .sources
+                        .iter()
+                        .filter(|s| s.binding != binding.id)
+                        .map(|s| s.action.clone())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let message = match diagnostic.code.as_str() {
+                        "duplicate" | "duplicate_binding" | "overlap" | "ambiguous_chord" => {
+                            format!("{} {others}", self.tr("冲突于"))
+                        }
+                        "prefix" | "prefix_ambiguity" | "sequence_prefix" => {
+                            format!("{} {others}", self.tr("序列前缀冲突于"))
+                        }
+                        "reserved" | "system_reserved" | "reserved_system" => {
+                            self.tr("Windows 保留组合键").into()
+                        }
+                        _ if !others.is_empty() => format!("{} {others}", self.tr("冲突于")),
+                        _ => diagnostic.message.clone(),
+                    };
+                    binding_view = binding_view.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(p.danger))
+                            .max_w(px(380.))
+                            .child(message),
+                    );
+                }
+                shortcuts = shortcuts.child(binding_view);
+            }
+            list = list.child(
+                div()
+                    .id(format!("action-row-{}", item.id))
+                    .px_4()
+                    .py_3()
+                    .min_h(px(54.))
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .when(index > 0, |s| s.border_t_1().border_color(rgba(p.border)))
+                    .child(
+                        div()
+                            .w(px(180.))
+                            .flex_shrink_0()
+                            .text_sm()
+                            .child(item.name.clone()),
+                    )
+                    .child(shortcuts),
+            );
+        }
+        list.into_any_element()
+    }
+
+    fn settings(&self, wide: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
+        let theme = self.segmented(
+            "theme",
+            &[("system", "跟随系统"), ("light", "亮色"), ("dark", "暗色")],
+            &self.settings.theme,
+            76.,
+            true,
+            |view, value, _| {
+                view.settings.theme = value.into();
+                view.system_dark = system_prefers_dark();
+                view.save_settings();
+            },
+            cx,
+        );
+        let transparent = self.settings.material != "solid";
+        let material = self.segmented(
+            "material",
+            &[
+                ("acrylic", "Acrylic"),
+                ("mica", "Mica"),
+                ("mica_alt", "Mica Alt"),
+            ],
+            &self.settings.material,
+            76.,
+            transparent,
+            |view, value, _| {
+                view.settings.material = value.into();
+                view.material = material_from_setting(value);
+                view.save_settings();
+            },
+            cx,
+        );
+        let language = self.language_picker(cx);
+        let appearance = surface(p)
+            .child(control_row(self.tr("主题"), theme, p, false))
+            .child(line(p))
+            .child(control_row(self.tr("语言"), language, p, false))
+            .child(line(p))
+            .child(self.switch_row(
+                "transparency",
+                self.tr("透明效果"),
+                transparent,
+                |view, _| {
+                    view.settings.material = if view.settings.material == "solid" {
+                        "acrylic"
+                    } else {
+                        "solid"
+                    }
+                    .into();
+                    view.material = material_from_setting(&view.settings.material);
+                    view.save_settings();
+                },
+                cx,
+            ))
+            .child(
+                div()
+                    .id("material-reveal")
+                    .overflow_hidden()
+                    .child(control_row(self.tr("背景材质"), material, p, true))
+                    .with_spring(
+                        "material-expansion",
+                        self.spring().with_epsilon(0.15).to(if transparent {
+                            58.0f32
+                        } else {
+                            0.0f32
+                        }),
+                        |s, h| s.h(px(h.max(0.))).opacity((h / 58.).clamp(0., 1.)),
+                    ),
+            );
+        let startup = surface(p)
+            .child(self.switch_row(
+                "autostart",
+                self.tr("开机自启"),
+                self.settings.launch_on_login,
+                |view, _| {
+                    view.settings.launch_on_login = !view.settings.launch_on_login;
+                    view.save_settings();
+                },
+                cx,
+            ))
+            .child(line(p))
+            .child(self.switch_row(
+                "start-hidden",
+                self.tr("启动时隐藏窗口"),
+                self.settings.start_hidden,
+                |view, _| {
+                    view.settings.start_hidden = !view.settings.start_hidden;
+                    view.save_settings();
+                },
+                cx,
+            ))
+            .child(line(p))
+            .child(self.switch_row(
+                "close-to-tray",
+                self.tr("关闭时隐藏到托盘"),
+                self.settings.close_to_tray,
+                |view, _| {
+                    view.settings.close_to_tray = !view.settings.close_to_tray;
+                    if view.settings.close_to_tray {
+                        view.settings.show_tray = true;
+                    }
+                    view.save_settings();
+                    view.update_agent(Request::SetTray {
+                        visible: view.settings.show_tray || view.settings.close_to_tray,
+                    });
+                },
+                cx,
+            ))
+            .child(line(p))
+            .child(self.switch_row(
+                "tray",
+                self.tr("显示托盘图标"),
+                self.settings.show_tray,
+                |view, _| {
+                    view.settings.show_tray = !view.settings.show_tray;
+                    if !view.settings.show_tray {
+                        view.settings.close_to_tray = false;
+                    }
+                    view.save_settings();
+                    view.update_agent(Request::SetTray {
+                        visible: view.settings.show_tray || view.settings.close_to_tray,
+                    });
+                },
+                cx,
+            ));
+        let input = surface(p)
+            .child(control_row(
+                self.tr("Caps 主键"),
+                self.button(
+                    "record-caps",
+                    key_display(&self.displayed_profile().caps.physical_key, self.language),
+                    if self.recording.as_deref() == Some("caps-key") {
+                        ButtonTone::Selected
+                    } else {
+                        ButtonTone::Normal
+                    },
+                    |view, _, cx| view.start_recording("caps-key".into(), cx),
+                    cx,
+                ),
+                p,
+                false,
+            ))
+            .child(line(p))
+            .child(self.switch_row(
+                "swap-caps-escape",
+                self.tr("交换 CapsLock 和 Esc"),
+                self.settings.swap_caps_escape,
+                |view, _| {
+                    view.settings.swap_caps_escape = !view.settings.swap_caps_escape;
+                    view.save_settings();
+                },
+                cx,
+            ));
+        let service = surface(p).child(self.switch_row(
+            "elevated-agent",
+            self.tr("管理员模式"),
+            self.settings.elevated_agent,
+            |view, _| {
+                view.settings.elevated_agent = !view.settings.elevated_agent;
+                view.save_settings();
+            },
+            cx,
+        ));
+        let service = service.child(line(p)).child(control_row(
+            self.tr("键位映射"),
+            self.button(
+                "restart-hook",
+                self.tr("重启输入服务"),
+                ButtonTone::Normal,
+                |view, _, _| view.update_agent(Request::RestartHook),
+                cx,
+            ),
+            p,
+            false,
+        ));
+        let column = || {
+            div()
+                .min_w(px(0.))
+                .when(wide, |s| s.flex_1())
+                .flex()
+                .flex_col()
+                .gap_5()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(
+                div()
+                    .flex()
+                    .gap_4()
+                    .when(!wide, |s| s.flex_col())
+                    .child(
+                        column()
+                            .child(group(self.tr("外观"), appearance, p))
+                            .child(group(self.tr("输入"), input, p)),
+                    )
+                    .child(
+                        column()
+                            .child(group(self.tr("启动与托盘"), startup, p))
+                            .child(group(self.tr("后台服务"), service, p)),
+                    ),
+            )
+            .child(
+                div()
+                    .self_center()
+                    .text_size(px(13.))
+                    .text_color(rgb(p.muted))
+                    .child(format!("Capselle {}", env!("CARGO_PKG_VERSION"))),
+            )
+    }
+}
+
+fn import_toml(text: &str, language: Language) -> Result<Profile> {
+    let mut profile: Profile = toml::from_str(text).map_err(|error| error.to_string())?;
+    if profile.kind != ProfileKind::Custom || profile.schema_version != SCHEMA_VERSION {
+        return Err(tr(language, "仅接受当前版本的自定义方案").into());
+    }
+    migrate_profile(&mut profile);
+    profile.id = new_id();
+    Ok(profile)
+}
+
+fn export_toml(
+    profile: &Profile,
+    profiles: &[Profile],
+    language: Language,
+) -> Result<(String, String)> {
+    let export = if profile.kind == ProfileKind::Builtin {
+        profile.derive_custom(format!("{} · {}", profile.name, tr(language, "导出")))
+    } else {
+        profile.clone()
+    };
+    let name = profile_display_name(&export, profiles, language)
+        .replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
+    let text = toml::to_string_pretty(&export).map_err(|error| error.to_string())?;
+    Ok((format!("{name}.toml"), text))
+}
+
+fn profile_display_name(profile: &Profile, profiles: &[Profile], language: Language) -> String {
+    let index = profiles
+        .iter()
+        .take_while(|other| other.id != profile.id)
+        .filter(|other| other.name == profile.name)
+        .count();
+    let name = if profile.kind == ProfileKind::Builtin {
+        match profile.id.as_str() {
+            "builtin.default" => tr(language, "默认"),
+            "builtin.vim" => "Vim",
+            _ => &profile.name,
+        }
+    } else {
+        &profile.name
+    };
+    if index == 0 {
+        name.to_owned()
+    } else {
+        format!("{name} ({})", index + 1)
+    }
+}
+
+fn unique_name(base: &str, profiles: &[Profile], language: Language) -> String {
+    let mut name = base.to_string();
+    let mut index = 2;
+    while profiles
+        .iter()
+        .any(|p| p.name == name || profile_display_name(p, profiles, language) == name)
+    {
+        name = format!("{base} ({index})");
+        index += 1;
+    }
+    name
+}
+
+fn logo_image() -> std::sync::Arc<gpui::Image> {
+    static LOGO: std::sync::OnceLock<std::sync::Arc<gpui::Image>> = std::sync::OnceLock::new();
+    LOGO.get_or_init(|| {
+        std::sync::Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            include_bytes!("../../../assets/capselle-logo.png").to_vec(),
+        ))
+    })
+    .clone()
+}
+
+fn surface(p: Palette) -> gpui::Div {
+    div()
+        .rounded(px(12.))
+        .overflow_hidden()
+        .border_1()
+        .border_color(rgba(p.border))
+        .bg(rgba(p.surface))
+}
+fn section_title(label: &str, p: Palette) -> gpui::Div {
+    div()
+        .text_sm()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(rgb(p.text))
+        .child(label.to_string())
+}
+fn line(p: Palette) -> gpui::Div {
+    div().h(px(1.)).mx_4().bg(rgba(p.border))
+}
+fn control_row(
+    label: &str,
+    control: impl IntoElement,
+    p: Palette,
+    border: bool,
+) -> impl IntoElement {
+    div()
+        .min_h(px(58.))
+        .py_3()
+        .px_4()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .when(border, |s| s.border_t_1().border_color(rgba(p.border)))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .text_sm()
+                .child(label.to_string()),
+        )
+        .child(div().flex_shrink_0().child(control))
+}
+fn group(title: &str, content: impl IntoElement, p: Palette) -> impl IntoElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .px_1()
+                .text_size(px(14.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(p.text))
+                .child(title.to_string()),
+        )
+        .child(content)
+}
+fn modifier_hint(label: &str, key: String, p: Palette) -> impl IntoElement {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_size(px(13.))
+        .text_color(rgb(p.muted))
+        .child(label.to_string())
+        .child(
+            div()
+                .h(px(24.))
+                .px_2()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgba(p.border))
+                .bg(rgb(p.keycap_face))
+                .text_size(px(12.))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(rgb(p.text))
+                .child(key),
+        )
+}
+fn info_row(label: &str, keys: &str, p: Palette, border: bool) -> impl IntoElement {
+    div()
+        .px_4()
+        .h(px(46.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .text_sm()
+        .when(border, |s| s.border_t_1().border_color(rgba(p.border)))
+        .child(label.to_string())
+        .child(div().text_color(rgb(p.muted)).child(keys.to_string()))
+}
+fn icon(glyph: &str, size: f32) -> impl IntoElement {
+    div()
+        .font_family("Segoe Fluent Icons")
+        .text_size(px(size))
+        .child(glyph.to_string())
+}
+fn blend(a: u32, b: u32, progress: f32) -> gpui::Rgba {
+    let a = rgba(a);
+    let b = rgba(b);
+    let t = progress.clamp(0., 1.);
+    gpui::Rgba {
+        r: a.r + (b.r - a.r) * t,
+        g: a.g + (b.g - a.g) * t,
+        b: a.b + (b.b - a.b) * t,
+        a: a.a + (b.a - a.a) * t,
+    }
+}
+fn with_alpha(color: u32, alpha: u32) -> u32 {
+    ((color & 0x00FF_FFFF) << 8) | (alpha & 0xFF)
+}
+fn key_display(key: &str, _language: Language) -> String {
+    match key {
+        "caps_lock" => "Caps Lock".into(),
+        "semicolon" => ";".into(),
+        "left_bracket" => "[".into(),
+        "right_bracket" => "]".into(),
+        "slash" => "/".into(),
+        "comma" => ",".into(),
+        "period" => ".".into(),
+        "space" => "Space".into(),
+        "tab" => "Tab".into(),
+        "backspace" => "Backspace".into(),
+        "delete" => "Delete".into(),
+        "escape" => "Esc".into(),
+        "enter" => "Enter".into(),
+        other => other.to_uppercase(),
+    }
+}
+fn chord_label(chord: &Chord, language: Language) -> String {
+    let mut parts = normalized_modifiers(chord)
+        .iter()
+        .map(|m| {
+            match m {
+                Modifier::Ctrl => "Ctrl",
+                Modifier::Shift => "Shift",
+                Modifier::Alt => "Alt",
+                Modifier::Win => "Win",
+                Modifier::LeftCtrl => tr(language, "left Ctrl"),
+                Modifier::RightCtrl => tr(language, "right Ctrl"),
+                Modifier::LeftShift => tr(language, "left Shift"),
+                Modifier::RightShift => tr(language, "right Shift"),
+                Modifier::LeftAlt | Modifier::RightAlt => "Alt",
+                Modifier::LeftWin => tr(language, "left Win"),
+                Modifier::RightWin => tr(language, "right Win"),
+            }
+            .to_string()
+        })
+        .collect::<Vec<_>>();
+    parts.push(key_display(&chord.key, language));
+    parts.join(" + ")
+}
+fn shortcut_label(binding: &Binding, language: Language) -> String {
+    let parts = binding
+        .trigger
+        .iter()
+        .map(|chord| chord_label(chord, language))
+        .collect::<Vec<_>>()
+        .join(" → ");
+    format!("Caps + {parts}")
+}
+fn action_key(profile: &Profile, id: &str, language: Language) -> String {
+    primary_binding(profile, id)
+        .and_then(|b| b.trigger.last())
+        .map(|chord| chord_label(chord, language))
+        .unwrap_or_else(|| "—".into())
+}
+fn keypad(keys: [String; 4], p: Palette) -> impl IntoElement {
+    let key = |label: &str, arrow: &str| {
+        div()
+            .relative()
+            .w(px(78.))
+            .h(px(62.))
+            .flex()
+            .flex_shrink_0()
+            .justify_center()
+            .child(
+                div()
+                    .absolute()
+                    .top(px(5.))
+                    .left_0()
+                    .right_0()
+                    .h(px(57.))
+                    .rounded(px(10.))
+                    .bg(rgb(p.keycap_edge)),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(57.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgba(p.border))
+                    .bg(rgb(p.keycap_face))
+                    .text_color(rgb(p.text))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .line_height(px(20.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(label.to_string()),
+                    )
+                    .child(
+                        div()
+                            .line_height(px(14.))
+                            .text_color(rgb(p.muted))
+                            .child(icon(arrow, 13.)),
+                    ),
+            )
+    };
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_1()
+        .pt_5()
+        .pb_2()
+        .child(key(&keys[0], "\u{E70E}"))
+        .child(
+            div()
+                .flex()
+                .gap_1()
+                .child(key(&keys[1], "\u{E76B}"))
+                .child(key(&keys[2], "\u{E70D}"))
+                .child(key(&keys[3], "\u{E76C}")),
+        )
+}
+fn material_from_setting(value: &str) -> WindowBackgroundAppearance {
+    match value {
+        "mica" => WindowBackgroundAppearance::MicaBackdrop,
+        "mica_alt" => WindowBackgroundAppearance::MicaAltBackdrop,
+        "solid" => WindowBackgroundAppearance::Opaque,
+        // The Windows 11 Acrylic backdrop is selected by style_settings_window.
+        // Use a transparent render target without legacy accent-policy Acrylic.
+        _ => {
+            if cfg!(windows) {
+                WindowBackgroundAppearance::MicaBackdrop
+            } else {
+                WindowBackgroundAppearance::Blurred
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn apply_native_style(window: &Window, material: &str, dark: bool) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match HasWindowHandle::window_handle(window).map(|handle| handle.as_raw()) {
+        Ok(RawWindowHandle::Win32(handle)) => {
+            capselle_windows::style_settings_window(handle.hwnd.get(), material, dark)
+        }
+        _ => false,
+    }
+}
+#[cfg(not(windows))]
+fn apply_native_style(_: &Window, _: &str, _: bool) -> bool {
+    true
+}
+#[cfg(windows)]
+use capselle_windows::system_prefers_dark;
+
+#[cfg(not(windows))]
+fn system_prefers_dark() -> bool {
+    false
+}
+
+impl Render for CapselleUi {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_rename_appearance(cx);
+        if capselle_windows::take_keys_request() {
+            self.navigate(Page::Keys, cx);
+        }
+        if self.applied_material != self.material {
+            window.set_background_appearance(self.material);
+            self.applied_material = self.material;
+        }
+        let style = (self.settings.material.clone(), self.dark_theme());
+        if self.applied_window_style.as_ref() != Some(&style) {
+            self.backdrop_supported = apply_native_style(window, &style.0, style.1);
+            self.applied_window_style = Some(style);
+        }
+        let p = self.palette();
+        let mut root = div()
+            .id("root")
+            .track_focus(&self.focus)
+            .relative()
+            .size_full()
+            .flex()
+            .overflow_hidden()
+            .font_family(match self.language {
+                Language::En => "Segoe UI Variable Text",
+                Language::ZhHk | Language::ZhTw => "Microsoft JhengHei UI",
+                _ => "Microsoft YaHei UI",
+            })
+            .on_key_down(cx.listener(Self::keyboard))
+            .text_color(rgb(p.text));
+        if self.settings.material == "solid" || !self.backdrop_supported {
+            root = root.bg(rgba(p.window));
+        }
+        let body = match self.page {
+            Page::Home => self.home(cx).into_any_element(),
+            Page::Keys => self.key_rows(cx).into_any_element(),
+            Page::Settings => self
+                .settings(window.viewport_size().width >= px(1024.), cx)
+                .into_any_element(),
+        };
+        let scroll_id = format!("{}-{}", self.page.index(), self.category.as_str());
+        let content = div()
+            .id(format!("page-scroll-{scroll_id}"))
+            .flex_1()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .child(div().relative().pb_5().child(body).with_animation(
+                format!("page-enter-{}", self.page_revision),
+                Animation::new(Duration::from_millis(220)).with_easing(pane_ease),
+                |s, progress| s.top(px(8. * (1. - progress))).opacity(progress),
+            ));
+        // A client-area button needs both mouse messages. Keep the native caption
+        // hit target on its sibling so Windows cannot consume the button press.
+        let header = div()
+            .h(px(76.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .id("title-drag")
+                    .flex_1()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .window_control_area(WindowControlArea::Drag)
+                    .text_size(px(24.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(self.page.label(self.language)),
+            )
+            .child(self.close_button(cx));
+        let recording = self.recording.is_some();
+        root.child(self.sidebar(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .px_6()
+                    .bg(rgba(p.window))
+                    .child(header)
+                    .when(self.page == Page::Keys, |s| {
+                        s.child(self.editor_toolbar(cx))
+                    })
+                    .child(content)
+                    .when(recording || !self.notice.is_empty(), |s| {
+                        s.child(
+                            div()
+                                .flex_shrink_0()
+                                .py_2()
+                                .text_size(px(13.))
+                                .text_color(rgb(p.muted))
+                                .child(if recording {
+                                    self.tr("录制中，按 Esc 取消").to_string()
+                                } else {
+                                    self.notice.clone()
+                                }),
+                        )
+                    })
+                    .when(self.dirty(), |s| s.child(self.draft_bar(cx))),
+            )
+            .when_some(self.confirmation.clone(), |root, kind| {
+                // Draw above the deferred profile picker, keeping the scroll position and page visible.
+                root.child(deferred(self.confirm(kind, cx)).with_priority(3))
+            })
+    }
+}
+
+fn config_dir() -> PathBuf {
+    capselle_model::config_dir()
+}
+fn read_agent_status() -> std::result::Result<Status, String> {
+    let response = agent_request(&Request::Status)?;
+    if !response.ok {
+        return Err(response.message);
+    }
+    response
+        .status
+        .filter(|status| status.running)
+        .ok_or_else(|| "Capselle 后台未返回有效状态".into())
+}
+pub fn run() {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let hidden = args.iter().any(|arg| arg == "--hidden");
+    application().run(move |cx: &mut App| {
+        let settings = read_settings(&config_dir()).unwrap_or_default();
+        cx.set_reduce_motion(settings.reduce_motion || !settings.animations);
+        let window_dark = match settings.theme.as_str() {
+            "light" => false,
+            "dark" => true,
+            _ => system_prefers_dark(),
+        };
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(1080.), px(760.)),
+                cx,
+            ))),
+            window_background: material_from_setting(&settings.material),
+            focus: !hidden,
+            show: !hidden,
+            is_resizable: true,
+            is_minimizable: true,
+            window_min_size: Some(size(px(900.), px(620.))),
+            titlebar: Some(gpui::TitlebarOptions {
+                title: Some("Capselle".into()),
+                appears_transparent: true,
+                traffic_light_position: None,
+            }),
+            app_id: Some("com.capselle.settings".into()),
+            ..Default::default()
+        };
+        let window_material = settings.material.clone();
+        cx.open_window(options, move |window, cx| {
+            apply_native_style(window, &window_material, window_dark);
+            let view = cx.new(CapselleUi::new);
+            let weak_view = view.downgrade();
+            window.on_window_should_close(cx, move |_, cx| {
+                weak_view
+                    .update(cx, |view, cx| view.close_window(cx))
+                    .unwrap_or(true)
+            });
+            view.read(cx).focus.clone().focus(window, cx);
+            view
+        })
+        .detach_and_log_err(cx);
+        cx.activate(!hidden);
+    });
+}

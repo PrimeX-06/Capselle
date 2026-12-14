@@ -1,0 +1,9 @@
+[package]
+name = "capselle-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+[dependencies]
+capselle-model = { path = "../capselle-model" }
+serde.workspace = true
+toml.workspace = true
