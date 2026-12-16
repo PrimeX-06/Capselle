@@ -278,10 +278,17 @@ impl PipeServer {
         unsafe {
             let mut shutdown_acknowledged = false;
             loop {
-                let connected = ConnectNamedPipe(self.handle, std::ptr::null_mut()) != 0
-                    || GetLastError() == ERROR_PIPE_CONNECTED;
-                if !connected {
-                    break;
+                if ConnectNamedPipe(self.handle, std::ptr::null_mut()) == 0 {
+                    match GetLastError() {
+                        ERROR_PIPE_CONNECTED => {}
+                        // A client may open and leave between Disconnect and Connect.
+                        // Reset this instance instead of taking the IPC service down.
+                        ERROR_NO_DATA | ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED => {
+                            DisconnectNamedPipe(self.handle);
+                            continue;
+                        }
+                        _ => break,
+                    }
                 }
                 let mut pid = 0;
                 let authenticated = GetNamedPipeClientProcessId(self.handle, &mut pid) != 0

@@ -6,6 +6,29 @@ use capselle_windows::{
 
 fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args.first().is_some_and(|arg| arg == "--caps-trace") {
+        #[cfg(debug_assertions)]
+        {
+            let enabled = match args.get(1).map(String::as_str) {
+                Some("on") => Some(true),
+                Some("off") => Some(false),
+                Some("status") | None => None,
+                _ => {
+                    eprintln!("Usage: capselle --caps-trace [on|off|status]");
+                    std::process::exit(2);
+                }
+            };
+            match request(&Request::CapsTrace { enabled }) {
+                Ok(reply) if reply.ok => {
+                    println!("{}", reply.message);
+                    return;
+                }
+                Ok(reply) => eprintln!("{}", reply.message),
+                Err(error) => eprintln!("Start the debug Agent first. {error}"),
+            }
+        }
+        std::process::exit(1);
+    }
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         let language = current_language();
         let settings = language.text(
@@ -46,6 +69,8 @@ fn main() {
         ] {
             println!("  {command:<30}{description}");
         }
+        #[cfg(debug_assertions)]
+        println!("  capselle --caps-trace [on|off|status]");
         return;
     }
     if args.iter().any(|arg| arg == "--version" || arg == "-V") {

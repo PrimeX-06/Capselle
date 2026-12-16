@@ -1,24 +1,46 @@
 use serde::{Deserialize, Serialize};
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureMode {
+    #[default]
+    Key,
+    WindowPrefix,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Status,
+    #[cfg(debug_assertions)]
+    CapsTrace {
+        enabled: Option<bool>,
+    },
     Pause,
     Resume,
     TogglePause,
     Reload,
     RestartHook,
-    BeginCapture { binding: String },
+    BeginCapture {
+        binding: String,
+        #[serde(default)]
+        mode: CaptureMode,
+    },
     EndCapture,
+    SubmitCapture,
     ShowSettings,
     ShowCheatsheet,
     Shutdown,
-    SetTray { visible: bool },
+    SetTray {
+        visible: bool,
+    },
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CapturedKey {
     pub scan_code: u16,
     pub modifier_mask: u16,
+    #[serde(default)]
+    pub mode: CaptureMode,
+    #[serde(default)]
+    pub caps: bool,
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Status {

@@ -1,4 +1,6 @@
 //! Platform services. GPUI is deliberately absent from this dependency graph.
+#[cfg(all(windows, debug_assertions))]
+pub mod caps_trace;
 #[cfg(windows)]
 mod hook;
 #[cfg(windows)]
@@ -6,6 +8,7 @@ mod ipc;
 #[cfg(windows)]
 mod native;
 pub mod protocol;
+pub mod window_ops;
 #[cfg(windows)]
 pub use {hook::*, ipc::*, native::*};
 #[cfg(not(windows))]

@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 pub use store::*;
 
 pub const SCHEMA_VERSION: u32 = 1;
-pub const PRESET_REVISION: u32 = 5;
+pub const PRESET_REVISION: u32 = 8;
 pub type Result<T> = std::result::Result<T, String>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -49,7 +49,7 @@ impl Modifier {
 #[serde(deny_unknown_fields)]
 pub struct Chord {
     pub key: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modifiers: Vec<Modifier>,
 }
 impl Chord {
@@ -239,16 +239,25 @@ pub enum HoldMode {
 #[serde(deny_unknown_fields)]
 pub struct CapsBehavior {
     pub physical_key: String,
+    /// Required trigger modifiers. Missing in schema-1 files means a single key.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modifiers: Vec<Modifier>,
     pub tap: Action,
     pub timeout_ms: u32,
     #[serde(default)]
     pub hold_mode: HoldMode,
     pub sequence_timeout_ms: u32,
 }
+impl CapsBehavior {
+    pub fn trigger(&self) -> Chord {
+        Chord::new(&self.physical_key, &self.modifiers)
+    }
+}
 impl Default for CapsBehavior {
     fn default() -> Self {
         Self {
             physical_key: "caps_lock".into(),
+            modifiers: Vec::new(),
             tap: Action::builtin("caps.toggle"),
             timeout_ms: 200,
             hold_mode: HoldMode::ModTap,
@@ -418,9 +427,27 @@ fn add_unassigned_actions(bindings: &mut Vec<Binding>) {
 fn complete_bindings(profile: &mut Profile) {
     let mut ids = BindingIds::default();
     let mut pending = Vec::new();
+    let window_actions_outside_caps = profile
+        .layers
+        .iter()
+        .filter(|layer| !(layer.id == "caps" && layer.activation == Activation::Caps))
+        .flat_map(|layer| &layer.bindings)
+        .filter_map(|binding| match &binding.action {
+            Action::Builtin { id } if id.starts_with("window.") => Some(id.clone()),
+            _ => None,
+        })
+        .collect::<HashSet<_>>();
     for layer in &mut profile.layers {
         if layer.id == "caps" && layer.activation == Activation::Caps {
             add_unassigned_actions(&mut layer.bindings);
+            layer.bindings.retain(|binding| match &binding.action {
+                Action::Builtin { id } => {
+                    binding.enabled
+                        || !binding.trigger.is_empty()
+                        || !window_actions_outside_caps.contains(id)
+                }
+                _ => true,
+            });
         }
         // Reserve persisted IDs first, even if an earlier alias has been deleted.
         for binding in &mut layer.bindings {
@@ -585,7 +612,21 @@ pub fn migrate_profile(profile: &mut Profile) {
         profile.based_on = Some("builtin.default".into());
     }
     fn retired(id: &str) -> bool {
-        id.starts_with("window.")
+        (id.starts_with("window.")
+            && !matches!(
+                id,
+                "window.move"
+                    | "window.resize"
+                    | "window.snap_left"
+                    | "window.snap_right"
+                    | "window.maximize_restore"
+                    | "window.previous_monitor"
+                    | "window.next_monitor"
+                    | "window.toggle_topmost"
+                    | "window.minimize"
+                    | "window.opacity_up"
+                    | "window.opacity_down"
+            ))
             || matches!(
                 id,
                 "cursor.up.10"
@@ -730,13 +771,59 @@ pub fn localized_actions(language: Language) -> Vec<ActionInfo> {
         } else {
             language.text("Move", "移动", "移動", "移動")
         };
-        let movement = |direction: &str, label: &str, n: u8, unit: &str| {
-            if language == Language::En {
+        let movement = |direction: &str, label: &str, n: u8, unit: &str| match language {
+            Language::En => {
                 let plural = if n == 1 { "" } else { "s" };
                 format!("{verb} {n} {unit}{plural} {direction}")
-            } else {
-                format!("向{label}{verb} {n} {unit}")
             }
+            Language::Ja => {
+                let label = match direction {
+                    "up" => "上",
+                    "down" => "下",
+                    "left" => "左",
+                    _ => "右",
+                };
+                format!("{label}へ{verb} {n}{unit}")
+            }
+            Language::Es => {
+                let label = match direction {
+                    "up" => "arriba",
+                    "down" => "abajo",
+                    "left" => "a la izquierda",
+                    _ => "a la derecha",
+                };
+                let unit = if n == 1 {
+                    unit
+                } else {
+                    match unit {
+                        "línea" => "líneas",
+                        "carácter" => "caracteres",
+                        "palabra" => "palabras",
+                        other => other,
+                    }
+                };
+                format!("{verb} {n} {unit} {label}")
+            }
+            Language::Fr => {
+                let label = match direction {
+                    "up" => "vers le haut",
+                    "down" => "vers le bas",
+                    "left" => "à gauche",
+                    _ => "à droite",
+                };
+                let unit = if n == 1 {
+                    unit
+                } else {
+                    match unit {
+                        "ligne" => "lignes",
+                        "caractère" => "caractères",
+                        "mot" => "mots",
+                        other => other,
+                    }
+                };
+                format!("{verb} {n} {unit} {label}")
+            }
+            _ => format!("向{label}{verb} {n} {unit}"),
         };
         for (direction, key, label) in [
             ("up", "up", "上"),
@@ -1040,6 +1127,89 @@ pub fn localized_actions(language: Language) -> Vec<ActionInfo> {
         vec![Chord::new("caps_lock", &[])],
         false,
     );
+    for (id, name) in [
+        (
+            "window.move",
+            language.text("Move window", "移动窗口", "移動視窗", "移動視窗"),
+        ),
+        (
+            "window.resize",
+            language.text(
+                "Resize window",
+                "调整窗口大小",
+                "調整視窗大小",
+                "調整視窗大小",
+            ),
+        ),
+        (
+            "window.opacity_up",
+            language.text(
+                "Increase window opacity",
+                "提高窗口不透明度",
+                "提高視窗不透明度",
+                "提高視窗不透明度",
+            ),
+        ),
+        (
+            "window.opacity_down",
+            language.text(
+                "Decrease window opacity",
+                "降低窗口不透明度",
+                "降低視窗不透明度",
+                "降低視窗不透明度",
+            ),
+        ),
+        (
+            "window.minimize",
+            language.text(
+                "Minimize current window",
+                "最小化当前窗口",
+                "最小化目前視窗",
+                "最小化目前視窗",
+            ),
+        ),
+        (
+            "window.maximize_restore",
+            language.text(
+                "Maximize / restore",
+                "最大化/还原窗口",
+                "最大化/還原視窗",
+                "最大化/還原視窗",
+            ),
+        ),
+        (
+            "window.toggle_topmost",
+            language.text("Toggle always on top", "切换置顶", "切換置頂", "切換置頂"),
+        ),
+        (
+            "window.snap_left",
+            language.text("Snap window left", "窗口靠左", "視窗靠左", "視窗靠左"),
+        ),
+        (
+            "window.snap_right",
+            language.text("Snap window right", "窗口靠右", "視窗靠右", "視窗靠右"),
+        ),
+        (
+            "window.previous_monitor",
+            language.text(
+                "Move to previous monitor",
+                "移至上一个显示器",
+                "移至上一個顯示器",
+                "移至上一個顯示器",
+            ),
+        ),
+        (
+            "window.next_monitor",
+            language.text(
+                "Move to next monitor",
+                "移至下一个显示器",
+                "移至下一個顯示器",
+                "移至下一個顯示器",
+            ),
+        ),
+    ] {
+        macro_add(id, name, "window", vec![], false);
+    }
     out
 }
 
@@ -1050,7 +1220,7 @@ pub fn preset(name: &str) -> Result<Profile> {
         _ => return Err(format!("Unknown preset: {name}")),
     };
 
-    let bindings = if short == "vim" {
+    let mut bindings = if short == "vim" {
         vim_bindings()
     } else {
         default_bindings()
@@ -1064,6 +1234,12 @@ pub fn preset(name: &str) -> Result<Profile> {
         on_miss: OnMiss::Continue,
         bindings: vec![],
     };
+    bindings.extend([
+        direct("window.move", "mouse_left", &[]),
+        direct("window.resize", "mouse_right", &[]),
+        direct("window.opacity_up", "wheel_up", &[]),
+        direct("window.opacity_down", "wheel_down", &[]),
+    ]);
     let mut profile = Profile {
         schema_version: SCHEMA_VERSION,
         id: format!("builtin.{short}"),
@@ -1279,6 +1455,7 @@ pub fn scan_code(name: &str) -> Option<u16> {
         "delete" => 0x153,
         "left_win" => 0x15b,
         "right_win" => 0x15c,
+        "mouse_middle" => 0x302,
         _ => {
             return name
                 .strip_prefix("scan_")
@@ -1288,6 +1465,12 @@ pub fn scan_code(name: &str) -> Option<u16> {
     })
 }
 pub fn key_name(code: u16) -> String {
+    if let Some(name) = match code {
+        0x302 => Some("mouse_middle"),
+        _ => None,
+    } {
+        return name.into();
+    }
     for n in [
         "escape",
         "1",

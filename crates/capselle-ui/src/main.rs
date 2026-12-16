@@ -7,7 +7,7 @@ use capselle_engine::{
 use capselle_model::*;
 use capselle_windows::{
     activate_mapping,
-    protocol::{Request, Status},
+    protocol::{CaptureMode, Request, Status},
     request as agent_request, system_accent_color,
 };
 use gpui::{
@@ -20,23 +20,41 @@ use gpui_platform::application;
 use name_input::NameInput;
 use std::{path::PathBuf, time::Duration};
 
-const LANGUAGES: [Language; 4] = [Language::En, Language::ZhCn, Language::ZhHk, Language::ZhTw];
+const LANGUAGES: [Language; 7] = [
+    Language::En,
+    Language::ZhCn,
+    Language::ZhHk,
+    Language::ZhTw,
+    Language::Ja,
+    Language::Es,
+    Language::Fr,
+];
 
 fn language_label(language: Language, system: Language) -> &'static str {
     if language == system {
-        language.text(
-            "English (System)",
-            "简体中文（系统）",
-            "繁體中文（香港）（系統）",
-            "繁體中文（台灣）（系統）",
-        )
+        match language {
+            Language::Ja => "日本語（システム）",
+            Language::Es => "Español (sistema)",
+            Language::Fr => "Français (système)",
+            _ => language.text(
+                "English (System)",
+                "简体中文（系统）",
+                "繁體中文（香港）（系統）",
+                "繁體中文（台灣）（系統）",
+            ),
+        }
     } else {
-        language.text(
-            "English",
-            "简体中文",
-            "繁體中文（香港）",
-            "繁體中文（台灣）",
-        )
+        match language {
+            Language::Ja => "日本語",
+            Language::Es => "Español",
+            Language::Fr => "Français",
+            _ => language.text(
+                "English",
+                "简体中文",
+                "繁體中文（香港）",
+                "繁體中文（台灣）",
+            ),
+        }
     }
 }
 
@@ -79,6 +97,8 @@ fn status_matches(left: &Option<Status>, right: &Option<Status>) -> bool {
                         .captured
                         .as_ref()
                         .map(|key| (key.scan_code, key.modifier_mask))
+                && left.captured.as_ref().map(|key| (key.mode, key.caps))
+                    == right.captured.as_ref().map(|key| (key.mode, key.caps))
                 && left.capture_cancelled == right.capture_cancelled
         }
         (None, None) => true,
@@ -121,6 +141,7 @@ enum Category {
     Cursor,
     Selection,
     Edit,
+    Window,
     Custom,
 }
 impl Category {
@@ -129,6 +150,7 @@ impl Category {
             Self::Cursor => "cursor",
             Self::Selection => "selection",
             Self::Edit => "edit",
+            Self::Window => "window",
             Self::Custom => "custom",
         }
     }
@@ -137,6 +159,7 @@ impl Category {
             Self::Cursor => tr(language, "光标移动"),
             Self::Selection => tr(language, "文字选区"),
             Self::Edit => tr(language, "删除与编辑"),
+            Self::Window => tr(language, "窗口操作"),
             Self::Custom => tr(language, "自定义映射"),
         }
     }
@@ -759,6 +782,11 @@ impl CapselleUi {
         self.cancel_recording();
         let mut candidate = self.displayed_profile().clone();
         if let Some(binding) = candidate.binding_mut(id) {
+            if matches!(&binding.action, Action::Builtin { id } if matches!(id.as_str(), "window.move" | "window.resize" | "window.opacity_up" | "window.opacity_down"))
+            {
+                self.finish_window_prefix_recording(id, 0, false, cx);
+                return;
+            }
             binding.enabled = false;
             self.stage(candidate);
             cx.notify();
@@ -804,15 +832,35 @@ impl CapselleUi {
     }
 
     fn start_recording(&mut self, id: String, cx: &mut Context<Self>) {
-        self.cancel_recording();
         let capture_binding = if id == "caps-key" {
             "caps-key"
         } else {
             "draft-key"
         }
         .to_string();
+        self.begin_recording(id, capture_binding, CaptureMode::Key, cx);
+    }
+
+    fn start_window_prefix_recording(&mut self, id: String, cx: &mut Context<Self>) {
+        self.begin_recording(
+            format!("window-prefix:{id}"),
+            format!("window-prefix:{id}"),
+            CaptureMode::WindowPrefix,
+            cx,
+        );
+    }
+
+    fn begin_recording(
+        &mut self,
+        id: String,
+        capture_binding: String,
+        mode: CaptureMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_recording();
         match agent_request(&Request::BeginCapture {
-            binding: capture_binding,
+            binding: capture_binding.clone(),
+            mode,
         }) {
             Ok(response) if response.ok => {
                 self.recording = Some(id.clone());
@@ -830,6 +878,7 @@ impl CapselleUi {
             }
         }
         let generation = self.capture_generation;
+        let recording_id = id.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
             // A recorder is bounded even if the Agent disconnects or stops responding.
@@ -855,11 +904,27 @@ impl CapselleUi {
                     .await;
                 if let Some(status) = status {
                     if let Some(captured) = status.captured {
-                        let _ = agent_request(&Request::EndCapture);
                         let _ = this.update(cx, |view, cx| {
-                            if view.capture_generation == generation {
+                            if view.capture_generation != generation
+                                || view.recording.as_deref() != Some(recording_id.as_str())
+                            {
+                                return;
+                            }
+                            let _ = agent_request(&Request::EndCapture);
+                            if captured.mode == CaptureMode::WindowPrefix {
+                                if let Some(binding_id) =
+                                    recording_id.strip_prefix("window-prefix:")
+                                {
+                                    view.finish_window_prefix_recording(
+                                        binding_id,
+                                        captured.modifier_mask,
+                                        captured.caps,
+                                        cx,
+                                    );
+                                }
+                            } else {
                                 view.finish_recording(
-                                    &id,
+                                    &recording_id,
                                     key_name(captured.scan_code),
                                     captured.modifier_mask,
                                     cx,
@@ -869,6 +934,18 @@ impl CapselleUi {
                         return;
                     }
                     if status.capture_cancelled {
+                        if recording_id.starts_with("window-prefix:") {
+                            let _ = this.update(cx, |view, cx| {
+                                if view.capture_generation == generation {
+                                    view.notice = view
+                                        .tr("窗口前缀只接受 Ctrl、Shift、Alt、Win 和 Caps")
+                                        .into();
+                                    view.cancel_recording();
+                                    cx.notify();
+                                }
+                            });
+                            return;
+                        }
                         break;
                     }
                 } else {
@@ -966,6 +1043,10 @@ impl CapselleUi {
     }
 
     fn keyboard(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // The native recorder owns shortcuts including Ctrl+S and modified Esc.
+        if self.recording.is_some() {
+            return;
+        }
         if let Some(Confirmation::Rename(input)) = &self.confirmation {
             if input.read(cx).composing() {
                 if matches!(event.keystroke.key.as_str(), "enter" | "escape" | "tab") {
@@ -1034,6 +1115,7 @@ impl CapselleUi {
             self.history_action(!event.keystroke.modifiers.shift, cx);
         }
     }
+
     fn import_profile(&mut self, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -1075,6 +1157,75 @@ impl CapselleUi {
             }
         })
         .detach();
+    }
+
+    fn finish_window_prefix_recording(
+        &mut self,
+        id: &str,
+        mask: u16,
+        caps: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut candidate = self.displayed_profile().clone();
+        let Some(mut binding) = candidate
+            .layers
+            .iter()
+            .flat_map(|layer| &layer.bindings)
+            .find(|binding| binding.id == id)
+            .cloned()
+        else {
+            self.recording = None;
+            return;
+        };
+        let inputs: &[(&str, &str)] = match &binding.action {
+            Action::Builtin { id } if id == "window.move" => &[("window.move", "mouse_left")],
+            Action::Builtin { id } if id == "window.resize" => &[("window.resize", "mouse_right")],
+            Action::Builtin { id } if id == "window.opacity_up" || id == "window.opacity_down" => {
+                &[
+                    ("window.opacity_up", "wheel_up"),
+                    ("window.opacity_down", "wheel_down"),
+                ]
+            }
+            _ => {
+                self.recording = None;
+                return;
+            }
+        };
+        let modifiers = [
+            (1, Modifier::Ctrl),
+            (2, Modifier::Shift),
+            (4, Modifier::Alt),
+            (8, Modifier::Win),
+        ]
+        .into_iter()
+        .filter_map(|(bit, modifier)| (mask & bit != 0).then_some(modifier))
+        .collect::<Vec<_>>();
+        let enabled = caps || !modifiers.is_empty();
+        let layer_id = if caps { "caps" } else { "base" };
+        for layer in &mut candidate.layers {
+            layer.bindings.retain(|existing| {
+                existing.id != id && !(inputs.len() == 2 && matches!(layer.id.as_str(), "base" | "caps")
+                    && matches!(&existing.action, Action::Builtin { id } if id == "window.opacity_up" || id == "window.opacity_down"))
+            });
+        }
+        let Some(layer) = candidate
+            .layers
+            .iter_mut()
+            .find(|layer| layer.id == layer_id)
+        else {
+            self.recording = None;
+            return;
+        };
+        for &(action, button) in inputs {
+            binding.action = Action::builtin(action);
+            binding.id = format!("{layer_id}.{action}");
+            binding.trigger = vec![Chord::new(button, &modifiers)];
+            binding.enabled = enabled;
+            layer.bindings.push(binding.clone());
+        }
+        self.recording = None;
+        self.stage(candidate);
+        cx.notify();
     }
 
     fn export_profile(&mut self, cx: &mut Context<Self>) {
@@ -1703,7 +1854,7 @@ impl CapselleUi {
                 cx,
             ));
         let mut pads = div().flex().gap_4();
-        let caps_key = key_display(&profile.caps.physical_key, self.language);
+        let caps_key = chord_label(&profile.caps.trigger(), self.language);
         for (group, title) in [
             ("cursor", self.tr("移动光标")),
             ("selection", self.tr("选择文字")),
@@ -1917,6 +2068,7 @@ impl CapselleUi {
             Category::Cursor,
             Category::Selection,
             Category::Edit,
+            Category::Window,
             Category::Custom,
         ] {
             tabs = tabs.child(self.button(
@@ -2282,13 +2434,13 @@ impl CapselleUi {
                     .filter(|diagnostic| diagnostic.sources.iter().any(|s| s.binding == binding.id))
                     .map(|diagnostic| match diagnostic.code.as_str() {
                         "duplicate" | "duplicate_binding" | "ambiguous_chord" => {
-                            self.tr("触发键与现有绑定冲突")
+                            self.tr("触发键与现有绑定冲突").to_owned()
                         }
-                        "sequence_prefix" => self.tr("触发键与序列前缀冲突"),
+                        "sequence_prefix" => self.tr("触发键与序列前缀冲突").to_owned(),
                         "reserved" | "system_reserved" | "reserved_system" => {
-                            self.tr("Windows 保留组合键")
+                            self.tr("Windows 保留组合键").to_owned()
                         }
-                        _ => diagnostic.message.as_str(),
+                        _ => i18n::diagnostic(self.language, &diagnostic.message),
                     })
                     .collect::<Vec<_>>();
                 let mut row = div()
@@ -2399,9 +2551,14 @@ impl CapselleUi {
         for (index, item) in self
             .actions
             .iter()
-            .filter(|a| a.category == self.category.as_str())
+            .filter(|a| a.category == self.category.as_str() && a.id != "window.opacity_down")
             .enumerate()
         {
+            let action_name = if item.id == "window.opacity_up" {
+                self.tr("调整窗口不透明度").to_owned()
+            } else {
+                item.name.clone()
+            };
             let bindings = profile
                 .layers
                 .iter()
@@ -2412,22 +2569,48 @@ impl CapselleUi {
             for binding in bindings {
                 let binding_id = binding.id.clone();
                 let target = binding_id.clone();
-                let recording = self.recording.as_deref() == Some(binding_id.as_str());
-                let mut binding_view = div().flex().flex_col().items_end().gap_1();
-                let label = if recording {
-                    self.tr("按下组合键 · Esc 取消").into()
+                let window_gesture = matches!(&binding.action, Action::Builtin { id } if matches!(id.as_str(), "window.move" | "window.resize" | "window.opacity_up" | "window.opacity_down"));
+                let prefix_recording_id = format!("window-prefix:{binding_id}");
+                let recording = if window_gesture {
+                    self.recording.as_deref() == Some(prefix_recording_id.as_str())
                 } else {
-                    if binding.enabled {
-                        shortcut_label(binding, self.language)
-                    } else {
-                        self.tr("未设置").into()
-                    }
+                    self.recording.as_deref() == Some(binding_id.as_str())
                 };
+                let window_caps = window_gesture
+                    && profile.layers.iter().any(|layer| {
+                        layer.activation == Activation::Caps
+                            && layer
+                                .bindings
+                                .iter()
+                                .any(|candidate| candidate.id == binding.id)
+                    });
+                let mut binding_view = div().flex().flex_col().items_end().gap_1();
+                let shortcut = if binding.enabled {
+                    if window_gesture {
+                        window_shortcut_label(binding, window_caps, self.language)
+                    } else {
+                        shortcut_label(binding, self.language)
+                    }
+                } else {
+                    self.tr("未设置").to_owned()
+                };
+                let button_label = if window_gesture && recording {
+                    self.tr("录入前缀中 · 松开修饰键提交")
+                } else if recording {
+                    self.tr("按下组合键 · Esc 取消")
+                } else {
+                    shortcut.as_str()
+                };
+                let keyboard_target = binding_id.clone();
                 let mut controls = div().flex().items_center().gap_1().child(
                     div()
                         .id(format!("record-{binding_id}"))
                         .role(Role::Button)
-                        .aria_label(format!("{} {}", self.tr("修改"), item.name))
+                        .aria_label(if window_gesture {
+                            format!("{} {} {button_label}", self.tr("录入前缀"), action_name)
+                        } else {
+                            format!("{} {}", self.tr("修改"), action_name)
+                        })
                         .focusable()
                         .tab_stop(self.confirmation.is_none())
                         .min_w(px(112.))
@@ -2456,25 +2639,70 @@ impl CapselleUi {
                             if recording {
                                 view.cancel_recording();
                                 cx.notify();
+                            } else if window_gesture {
+                                view.start_window_prefix_recording(target.clone(), cx);
                             } else {
                                 view.start_recording(target.clone(), cx);
                             }
                         }))
                         .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
                             if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                view.start_recording(binding_id.clone(), cx);
+                                if recording {
+                                    view.cancel_recording();
+                                } else if window_gesture {
+                                    view.start_window_prefix_recording(keyboard_target.clone(), cx);
+                                } else {
+                                    view.start_recording(keyboard_target.clone(), cx);
+                                }
                                 cx.stop_propagation();
                             }
                         }))
-                        .child(label),
+                        .child(button_label.to_owned()),
                 );
+                if window_gesture {
+                    if recording {
+                        controls = controls.child(
+                            div()
+                                .id(format!("window-prefix-disable-{binding_id}"))
+                                .role(Role::Button)
+                                .aria_label(self.tr("停用窗口操作前缀"))
+                                .focusable()
+                                .tab_stop(self.confirmation.is_none())
+                                .h(px(30.))
+                                .px_3()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(rgba(p.border))
+                                .bg(rgba(p.surface_alt))
+                                .text_xs()
+                                .text_color(rgb(p.muted))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    match agent_request(&Request::SubmitCapture) {
+                                        Ok(response) if response.ok => {}
+                                        Ok(response) => view.notice = response.message,
+                                        Err(_) => {
+                                            view.notice = view
+                                                .tr("映射后台暂不可用，请恢复连接后再录制按键")
+                                                .into()
+                                        }
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(self.tr("停用 / 无前缀")),
+                        );
+                    }
+                }
                 if binding.enabled {
                     let action = binding.id.clone();
                     controls = controls.child(
                         div()
                             .id(format!("clear-{}", binding.id))
                             .role(Role::Button)
-                            .aria_label(format!("{} {}", self.tr("清除快捷键"), item.name))
+                            .aria_label(format!("{} {}", self.tr("清除快捷键"), action_name))
                             .focusable()
                             .tab_stop(self.confirmation.is_none())
                             .size(px(24.))
@@ -2517,6 +2745,7 @@ impl CapselleUi {
                         .collect::<Vec<_>>()
                         .join(", ");
                     let message = match diagnostic.code.as_str() {
+                        "unreachable_caps" => self.tr("Caps 触发键占用此键或修饰键").into(),
                         "duplicate" | "duplicate_binding" | "overlap" | "ambiguous_chord" => {
                             format!("{} {others}", self.tr("冲突于"))
                         }
@@ -2527,7 +2756,7 @@ impl CapselleUi {
                             self.tr("Windows 保留组合键").into()
                         }
                         _ if !others.is_empty() => format!("{} {others}", self.tr("冲突于")),
-                        _ => diagnostic.message.clone(),
+                        _ => i18n::diagnostic(self.language, &diagnostic.message),
                     };
                     binding_view = binding_view.child(
                         div()
@@ -2554,7 +2783,7 @@ impl CapselleUi {
                             .w(px(180.))
                             .flex_shrink_0()
                             .text_sm()
-                            .child(item.name.clone()),
+                            .child(action_name.clone()),
                     )
                     .child(shortcuts),
             );
@@ -2690,10 +2919,10 @@ impl CapselleUi {
             ));
         let input = surface(p)
             .child(control_row(
-                self.tr("Caps 主键"),
+                self.tr("Caps 触发键"),
                 self.button(
                     "record-caps",
-                    key_display(&self.displayed_profile().caps.physical_key, self.language),
+                    chord_label(&self.displayed_profile().caps.trigger(), self.language),
                     if self.recording.as_deref() == Some("caps-key") {
                         ButtonTone::Selected
                     } else {
@@ -2705,6 +2934,23 @@ impl CapselleUi {
                 p,
                 false,
             ))
+            .when(
+                self.diagnostics
+                    .iter()
+                    .any(|d| d.code == "caps" || d.code == "unreachable_caps"),
+                |input| {
+                    input.child(
+                        div()
+                            .px_4()
+                            .pb_3()
+                            .text_xs()
+                            .text_color(rgb(p.danger))
+                            .child(
+                                self.tr("触发键无效或与现有键位冲突，请在键位编辑中修复后保存。"),
+                            ),
+                    )
+                },
+            )
             .child(line(p))
             .child(self.switch_row(
                 "swap-caps-escape",
@@ -2990,9 +3236,14 @@ fn blend(a: u32, b: u32, progress: f32) -> gpui::Rgba {
 fn with_alpha(color: u32, alpha: u32) -> u32 {
     ((color & 0x00FF_FFFF) << 8) | (alpha & 0xFF)
 }
-fn key_display(key: &str, _language: Language) -> String {
+fn key_display(key: &str, language: Language) -> String {
     match key {
-        "caps_lock" => "Caps Lock".into(),
+        "caps_lock" => tr(language, "caps_lock").into(),
+        "mouse_left" => tr(language, "鼠标左键").into(),
+        "mouse_right" => tr(language, "鼠标右键").into(),
+        "mouse_middle" => tr(language, "鼠标中键").into(),
+        "wheel_up" => tr(language, "滚轮上下").into(),
+        "wheel_down" => tr(language, "滚轮向下").into(),
         "semicolon" => ";".into(),
         "left_bracket" => "[".into(),
         "right_bracket" => "]".into(),
@@ -3031,6 +3282,7 @@ fn chord_label(chord: &Chord, language: Language) -> String {
     parts.push(key_display(&chord.key, language));
     parts.join(" + ")
 }
+
 fn shortcut_label(binding: &Binding, language: Language) -> String {
     let parts = binding
         .trigger
@@ -3039,6 +3291,18 @@ fn shortcut_label(binding: &Binding, language: Language) -> String {
         .collect::<Vec<_>>()
         .join(" → ");
     format!("Caps + {parts}")
+}
+fn window_shortcut_label(binding: &Binding, caps: bool, language: Language) -> String {
+    let chord = binding
+        .trigger
+        .first()
+        .map(|chord| chord_label(chord, language))
+        .unwrap_or_default();
+    if caps {
+        format!("Caps + {chord}")
+    } else {
+        chord
+    }
 }
 fn action_key(profile: &Profile, id: &str, language: Language) -> String {
     primary_binding(profile, id)
@@ -3177,6 +3441,8 @@ impl Render for CapselleUi {
             .font_family(match self.language {
                 Language::En => "Segoe UI Variable Text",
                 Language::ZhHk | Language::ZhTw => "Microsoft JhengHei UI",
+                Language::Ja => "Yu Gothic UI",
+                Language::Es | Language::Fr => "Segoe UI",
                 _ => "Microsoft YaHei UI",
             })
             .on_key_down(cx.listener(Self::keyboard))

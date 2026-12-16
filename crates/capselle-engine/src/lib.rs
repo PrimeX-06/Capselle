@@ -1,5 +1,7 @@
 //! Deterministic, platform-independent input state machine. Hook path does no I/O.
 pub mod editing;
+pub mod mouse;
+pub mod window_geometry;
 use capselle_model::*;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, sync::Arc};
@@ -45,6 +47,8 @@ pub struct CompiledLayer {
     pub when: AppCondition,
     pub on_miss: OnMiss,
     pub nodes: Vec<Node>,
+    pub mouse_bindings: Vec<(u16, u16, usize)>,
+    pub wheel_bindings: Vec<(u16, u16, usize)>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Output {
@@ -56,6 +60,55 @@ pub struct PreparedAction {
     pub action: Action,
     pub output: Vec<Output>,
     pub repeatable: bool,
+    pub window_op: Option<WindowOp>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MouseActionMatch {
+    pub action: usize,
+    pub modifiers: u16,
+    pub caps_layer: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowOp {
+    Move,
+    Resize,
+    SnapLeft,
+    SnapRight,
+    MaximizeRestore,
+    PreviousMonitor,
+    NextMonitor,
+    ToggleTopmost,
+    Minimize,
+    OpacityUp,
+    OpacityDown,
+}
+impl WindowOp {
+    pub fn from_action(action: &Action) -> Option<Self> {
+        match action {
+            Action::Builtin { id } if id == "window.move" => Some(Self::Move),
+            Action::Builtin { id } if id == "window.resize" => Some(Self::Resize),
+            Action::Builtin { id } if id == "window.snap_left" => Some(Self::SnapLeft),
+            Action::Builtin { id } if id == "window.snap_right" => Some(Self::SnapRight),
+            Action::Builtin { id } if id == "window.maximize_restore" => {
+                Some(Self::MaximizeRestore)
+            }
+            Action::Builtin { id } if id == "window.previous_monitor" => {
+                Some(Self::PreviousMonitor)
+            }
+            Action::Builtin { id } if id == "window.next_monitor" => Some(Self::NextMonitor),
+            Action::Builtin { id } if id == "window.toggle_topmost" => Some(Self::ToggleTopmost),
+            Action::Builtin { id } if id == "window.minimize" => Some(Self::Minimize),
+            Action::Builtin { id } if id == "window.opacity_up" => Some(Self::OpacityUp),
+            Action::Builtin { id } if id == "window.opacity_down" => Some(Self::OpacityDown),
+            _ => None,
+        }
+    }
+    pub fn is_drag(self) -> bool {
+        matches!(self, Self::Move | Self::Resize)
+    }
+    pub fn is_opacity(self) -> bool {
+        matches!(self, Self::OpacityUp | Self::OpacityDown)
+    }
 }
 #[derive(Clone, Debug)]
 pub struct CompiledProfile {
@@ -66,6 +119,7 @@ pub struct CompiledProfile {
     pub swap_caps_escape: bool,
     pub suppress_modified_caps: bool,
     pub caps_scan: u16,
+    pub caps_modifiers: u16,
     pub diagnostics: Vec<Diagnostic>,
 }
 fn source(layer: &Layer, b: &Binding) -> Source {
@@ -77,9 +131,117 @@ fn source(layer: &Layer, b: &Binding) -> Source {
         priority: layer.priority,
     }
 }
+fn expanded_modifiers(mask: u16) -> u16 {
+    let mut expanded = mask;
+    for (generic, sides) in [(1, 48), (2, 192), (4, 768), (8, 3072)] {
+        if mask & generic != 0 {
+            expanded |= sides;
+        }
+    }
+    expanded
+}
+fn trigger_matches(required: u16, actual: u16) -> bool {
+    let compatible = [(1, 48), (2, 192), (4, 768), (8, 3072)]
+        .iter()
+        .all(|(generic, sides)| {
+            if required & generic != 0 {
+                actual & (generic | sides) != 0
+            } else {
+                actual & (required & sides) == required & sides
+            }
+        });
+    compatible
+        && [(1, 48), (4, 768), (8, 3072)]
+            .iter()
+            .all(|(generic, sides)| {
+                required & (generic | sides) != 0 || actual & (generic | sides) == 0
+            })
+}
+fn trigger_required_held(required: u16, actual: u16) -> bool {
+    [(1, 48), (2, 192), (4, 768), (8, 3072)]
+        .iter()
+        .all(|(generic, sides)| {
+            if required & generic != 0 {
+                actual & (generic | sides) != 0
+            } else {
+                actual & (required & sides) == required & sides
+            }
+        })
+}
+fn mouse_modifiers_match(required: u16, actual: u16) -> bool {
+    [(1, 48), (2, 192), (4, 768), (8, 3072)]
+        .iter()
+        .all(|(generic, sides)| {
+            let required_family = required & (generic | sides);
+            let actual_family = actual & (generic | sides);
+            if required & generic != 0 {
+                actual_family != 0
+            } else if required_family & sides != 0 {
+                actual_family & sides == required_family & sides
+            } else {
+                actual_family == 0
+            }
+        })
+}
+fn strip_trigger_modifiers(mask: u16, trigger: u16) -> u16 {
+    let mut result = mask;
+    for (generic, sides) in [(1, 48), (2, 192), (4, 768), (8, 3072)] {
+        if trigger & generic != 0 {
+            result &= !(generic | sides);
+        } else if trigger & sides != 0 {
+            result &= !(trigger & sides);
+            if result & sides == 0 {
+                result &= !generic;
+            }
+        }
+    }
+    result
+}
+fn mouse_trigger(key: &str) -> bool {
+    matches!(
+        key,
+        "mouse_left"
+            | "mouse_right"
+            | "mouse_middle"
+            | "mouse_x1"
+            | "mouse_x2"
+            | "mouse_wheel_horizontal"
+            | "wheel_up"
+            | "wheel_down"
+    )
+}
+fn wheel_trigger(key: &str) -> bool {
+    matches!(key, "wheel_up" | "wheel_down")
+}
+fn valid_opacity_binding(layer: &Layer, binding: &Binding) -> bool {
+    binding.trigger.len() == 1
+        && matches!(
+            (
+                WindowOp::from_action(&binding.action),
+                binding.trigger[0].key.as_str()
+            ),
+            (Some(WindowOp::OpacityUp), "wheel_up") | (Some(WindowOp::OpacityDown), "wheel_down")
+        )
+        && match layer.activation {
+            Activation::Caps => true,
+            Activation::Always => binding.trigger[0].mask() != 0,
+            Activation::Manual | Activation::AutoApp => false,
+        }
+}
 fn token(c: &Chord) -> Option<Token> {
+    let scan = match c.key.as_str() {
+        "mouse_left" => 0x300,
+        "mouse_right" => 0x301,
+        "mouse_middle" => 0x302,
+        "mouse_x1" => 0x303,
+        "mouse_x2" => 0x304,
+        "mouse_wheel_horizontal" => 0x305,
+        "wheel_up" => 0x306,
+        "wheel_down" => 0x307,
+        _ => scan_code(&c.key)?,
+    };
     Some(Token {
-        scan: scan_code(&c.key)?,
+        scan,
         modifiers: c.mask(),
     })
 }
@@ -163,6 +325,33 @@ pub fn analyze(p: &Profile) -> Vec<Diagnostic> {
             vec![],
         ))
     }
+    let trigger = p.caps.trigger();
+    let mut seen_modifiers = HashSet::new();
+    if trigger.modifiers.len() > 8
+        || scan_code(&trigger.key).is_some_and(|scan| modifier_for_scan(scan).is_some())
+        || trigger.modifiers.iter().any(|m| !seen_modifiers.insert(*m))
+        || [(1, 48), (2, 192), (4, 768), (8, 3072)]
+            .iter()
+            .any(|(generic, sides)| {
+                let raw = trigger.modifiers.iter().fold(0, |mask, m| mask | m.bit());
+                raw & generic != 0 && raw & sides != 0
+            })
+    {
+        d.push(diagnostic(
+            "caps",
+            Severity::Error,
+            "Caps trigger requires one physical key and optional non-duplicate modifiers",
+            vec![],
+        ));
+    }
+    if !trigger.modifiers.is_empty() {
+        d.push(diagnostic(
+            "caps_shortcut",
+            Severity::Info,
+            "The trigger shortcut is reserved; short taps run Caps tap, not the original shortcut",
+            vec![],
+        ));
+    }
     if p.layers.len() > 32 {
         d.push(diagnostic(
             "limit",
@@ -225,7 +414,21 @@ pub fn analyze(p: &Profile) -> Vec<Diagnostic> {
                 ))
             }
             for c in &b.trigger {
-                if scan_code(&c.key).is_none() {
+                let action_window_op = WindowOp::from_action(&b.action);
+                let supported_pointer_trigger = action_window_op.is_some_and(|op| {
+                    op.is_drag()
+                        || (op.is_opacity() && wheel_trigger(&c.key))
+                        || (op == WindowOp::ToggleTopmost && c.key == "mouse_middle")
+                });
+                if mouse_trigger(&c.key) && !supported_pointer_trigger {
+                    d.push(diagnostic(
+                        "mouse_trigger",
+                        Severity::Error,
+                        "Mouse triggers are reserved for supported window actions",
+                        vec![s.clone()],
+                    ));
+                }
+                if scan_code(&c.key).is_none() && !mouse_trigger(&c.key) {
                     d.push(diagnostic(
                         "key",
                         Severity::Error,
@@ -255,8 +458,18 @@ pub fn analyze(p: &Profile) -> Vec<Diagnostic> {
                         vec![s.clone()],
                     ))
                 }
-                if l.activation == Activation::Caps
-                    && scan_code(&c.key) == scan_code(&p.caps.physical_key)
+                let caps_mask = trigger.mask();
+                let stripped = strip_trigger_modifiers(c.mask(), caps_mask);
+                if (l.activation == Activation::Caps
+                    && (scan_code(&c.key) == scan_code(&p.caps.physical_key)
+                        || (stripped != c.mask()
+                            && !WindowOp::from_action(&b.action)
+                                .is_some_and(|op| op.is_drag() || op.is_opacity()))))
+                    || (l.activation != Activation::Caps
+                        && b.trigger.first() == Some(c)
+                        && scan_code(&c.key) == scan_code(&p.caps.physical_key)
+                        && (caps_mask == 0
+                            || trigger_matches(caps_mask, expanded_modifiers(c.mask()))))
                 {
                     d.push(diagnostic(
                         "unreachable_caps",
@@ -264,6 +477,57 @@ pub fn analyze(p: &Profile) -> Vec<Diagnostic> {
                         "Caps trigger cannot also be a key inside its own layer",
                         vec![s.clone()],
                     ))
+                }
+            }
+            if let Some(window_op) = WindowOp::from_action(&b.action) {
+                if window_op.is_opacity() {
+                    if !valid_opacity_binding(l, b) {
+                        d.push(diagnostic(
+                            "window_opacity_trigger",
+                            Severity::Warning,
+                            "Window opacity requires wheel_up or wheel_down with Caps or at least one Ctrl/Shift/Alt/Win modifier; empty and unsupported prefixes are skipped",
+                            vec![s.clone()],
+                        ));
+                    }
+                } else {
+                    let fixed_button = match window_op {
+                        WindowOp::Move => Some("mouse_left"),
+                        WindowOp::Resize => Some("mouse_right"),
+                        _ => None,
+                    };
+                    let mouse_binding = fixed_button.is_some_and(|button| {
+                        b.trigger.len() == 1
+                            && b.trigger[0].key == button
+                            && matches!(l.activation, Activation::Caps | Activation::Always)
+                            && (l.activation != Activation::Always || b.trigger[0].mask() != 0)
+                    });
+                    let invalid_drag_binding = window_op.is_drag() && !mouse_binding;
+                    let invalid_direct_binding = !window_op.is_drag()
+                        && (l.activation != Activation::Caps
+                            || b.trigger.len() != 1
+                            || (mouse_trigger(&b.trigger[0].key)
+                                && !(window_op == WindowOp::ToggleTopmost
+                                    && b.trigger[0].key == "mouse_middle")));
+                    if invalid_drag_binding || invalid_direct_binding {
+                        d.push(diagnostic(
+                            if invalid_drag_binding {
+                                "window_drag_trigger"
+                            } else {
+                                "window_trigger"
+                            },
+                            if invalid_drag_binding {
+                                Severity::Warning
+                            } else {
+                                Severity::Error
+                            },
+                            if invalid_drag_binding {
+                                "Window move uses the left button and resize uses the right button; enable Caps or choose at least one modifier. Empty or unsupported bindings are skipped"
+                            } else {
+                                "Window actions require one direct Caps trigger; move and resize use a mouse button"
+                            },
+                            vec![s.clone()],
+                        ));
+                    }
                 }
             }
             validate_action(&b.action, &layers, 0, &mut d, Some(s.clone()));
@@ -370,6 +634,10 @@ fn validate_action(
             Action::Builtin { id } => {
                 if !builtin_actions().iter().any(|a| a.id == *id) {
                     error = Some(format!("Unknown action {id}"))
+                } else if id.starts_with("window.")
+                    && (WindowOp::from_action(a).is_none() || depth != 0 || s.is_none())
+                {
+                    error = Some("Window actions must be direct bindings in the Caps layer".into());
                 }
             }
             Action::SendKeys { chords, repeat } => {
@@ -477,10 +745,12 @@ pub fn prepare(a: Action) -> PreparedAction {
         }
     }
     let repeatable = !output.is_empty() && !matches!(&a,Action::Builtin{id}if id=="caps.toggle");
+    let window_op = WindowOp::from_action(&a);
     PreparedAction {
         action: a,
         output,
         repeatable,
+        window_op,
     }
 }
 pub fn compile(p: Profile) -> std::result::Result<Arc<CompiledProfile>, Vec<Diagnostic>> {
@@ -506,7 +776,54 @@ pub fn compile_with_options(
     let mut layers = Vec::new();
     for l in &p.layers {
         let mut nodes = vec![Node::default()];
+        let mut mouse_bindings = Vec::new();
+        let mut wheel_bindings = Vec::new();
         for b in l.bindings.iter().filter(|b| b.enabled) {
+            if WindowOp::from_action(&b.action).is_some_and(WindowOp::is_opacity) {
+                if valid_opacity_binding(l, b) {
+                    let scan = token(&b.trigger[0]).map(|t| t.scan).unwrap_or(0);
+                    if scan != 0 {
+                        wheel_bindings.push((scan, b.trigger[0].mask(), actions.len()));
+                        actions.push(prepare(b.action.clone()));
+                    }
+                }
+                continue;
+            }
+            if WindowOp::from_action(&b.action).is_some_and(|window_op| {
+                if !window_op.is_drag() {
+                    return false;
+                }
+                let button = match window_op {
+                    WindowOp::Move => "mouse_left",
+                    WindowOp::Resize => "mouse_right",
+                    _ => return false,
+                };
+                !(b.trigger.len() == 1
+                    && b.trigger[0].key == button
+                    && matches!(l.activation, Activation::Caps | Activation::Always)
+                    && (l.activation != Activation::Always || b.trigger[0].mask() != 0))
+            }) {
+                continue;
+            }
+            if b.trigger.len() == 1 && mouse_trigger(&b.trigger[0].key) {
+                if let Some(window_op) = WindowOp::from_action(&b.action) {
+                    let scan = token(&b.trigger[0]).map(|t| t.scan).unwrap_or(0);
+                    let supported = window_op.is_drag()
+                        || (window_op == WindowOp::ToggleTopmost
+                            && scan == 0x302
+                            && l.activation == Activation::Caps);
+                    if supported {
+                        if scan != 0 {
+                            mouse_bindings.push((scan, b.trigger[0].mask(), actions.len()));
+                        }
+                        actions.push(prepare(b.action.clone()));
+                        continue;
+                    }
+                }
+            }
+            if b.trigger.iter().any(|chord| mouse_trigger(&chord.key)) {
+                continue;
+            }
             let mut index = 0;
             for c in &b.trigger {
                 let t = token(c).unwrap();
@@ -535,11 +852,14 @@ pub fn compile_with_options(
             when: l.when.clone(),
             on_miss: l.on_miss,
             nodes,
+            mouse_bindings,
+            wheel_bindings,
         })
     }
     layers.sort_by_key(|l| std::cmp::Reverse(l.priority));
     Ok(Arc::new(CompiledProfile {
         caps_scan: scan_code(&p.caps.physical_key).unwrap(),
+        caps_modifiers: p.caps.trigger().mask(),
         profile: p,
         layers,
         actions,
@@ -565,15 +885,35 @@ pub struct Decision {
     pub tap_scan: Option<u16>,
     pub tap_modifiers: u16,
 }
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CapsKeyCheck {
+    pub checked: usize,
+    pub released: usize,
+    pub scans: [u16; 8],
+}
+#[cfg(debug_assertions)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CapsSnapshot {
+    pub bypass: bool,
+    pub used: bool,
+    pub chord_key_pressed: bool,
+    pub repeat: bool,
+    pub held_ms: Option<u64>,
+    pub other_keys: u16,
+    pub swallowed_keys: u16,
+}
 pub struct Engine {
     pub config: Arc<CompiledProfile>,
     physical: [bool; 512],
     swallowed: [bool; 512],
     caps_down: bool,
     caps_used: bool,
+    #[cfg(debug_assertions)]
+    chord_key_pressed: bool,
     caps_modifier_chord: bool,
     caps_chord_modifiers: u16,
     caps_since: u64,
+    caps_trigger_sides: u16,
     pending_swap: Option<(u16, u64)>,
     sequence: Option<(usize, usize, u64)>,
     active_apps: u32,
@@ -590,9 +930,12 @@ impl Engine {
             swallowed: [false; 512],
             caps_down: false,
             caps_used: false,
+            #[cfg(debug_assertions)]
+            chord_key_pressed: false,
             caps_modifier_chord: false,
             caps_chord_modifiers: 0,
             caps_since: 0,
+            caps_trigger_sides: 0,
             pending_swap: None,
             sequence: None,
             active_apps: u32::MAX,
@@ -605,10 +948,103 @@ impl Engine {
     pub fn quiescent(&self) -> bool {
         !self.physical.iter().any(|v| *v)
     }
+    /// Before a fresh Caps press, repair missing releases only for keys that
+    /// reached Windows. A swallowed down can look up even while still held.
+    pub fn reconcile_caps_press(&mut self, mut is_down: impl FnMut(u16) -> bool) -> CapsKeyCheck {
+        let mut check = CapsKeyCheck::default();
+        if self.paused || self.bypass || self.physical[self.config.caps_scan as usize] {
+            return check;
+        }
+        for (index, down) in self.physical.iter_mut().enumerate() {
+            let scan = index as u16;
+            if !*down || self.swallowed[index] || modifier_for_scan(scan).is_some() {
+                continue;
+            }
+            check.checked += 1;
+            if !is_down(scan) {
+                *down = false;
+                check.scans[check.released] = scan;
+                check.released += 1;
+            }
+            if check.checked == check.scans.len() {
+                break;
+            }
+        }
+        check
+    }
+    #[cfg(debug_assertions)]
+    pub fn key_down(&self, scan: u16) -> bool {
+        self.physical.get(scan as usize).copied().unwrap_or(false)
+    }
+    #[cfg(debug_assertions)]
+    pub fn caps_snapshot(&self, now: u64) -> CapsSnapshot {
+        let caps = self.config.caps_scan as usize;
+        let mut snapshot = CapsSnapshot {
+            bypass: self.bypass,
+            used: self.caps_used,
+            chord_key_pressed: self.caps_down && self.chord_key_pressed,
+            repeat: self.physical[caps],
+            held_ms: self.caps_down.then(|| now.saturating_sub(self.caps_since)),
+            ..Default::default()
+        };
+        for (scan, &down) in self.physical.iter().enumerate() {
+            if !down || scan == caps || modifier_for_scan(scan as u16).is_some() {
+                continue;
+            }
+            snapshot.other_keys += 1;
+            if self.swallowed[scan] {
+                snapshot.swallowed_keys += 1;
+            }
+        }
+        snapshot
+    }
+    /// Only reserve Win when an enabled pointer gesture in this app uses it.
+    pub fn can_defer_win(&self, scan: u16) -> bool {
+        if self.paused
+            || self.bypass
+            || !matches!(scan, 0x15b | 0x15c)
+            || self.config.caps_scan == scan
+            || self.physical[scan as usize]
+        {
+            return false;
+        }
+        let win = if scan == 0x15b { 8 | 1024 } else { 8 | 2048 };
+        self.config.layers.iter().enumerate().any(|(index, layer)| {
+            self.active_apps & (1 << index) != 0
+                && layer
+                    .mouse_bindings
+                    .iter()
+                    .chain(&layer.wheel_bindings)
+                    .any(|(_, required, _)| {
+                        required & win != 0
+                            || (layer.activation == Activation::Caps
+                                && self.config.caps_modifiers & win != 0)
+                    })
+        })
+    }
+    pub fn own_win(&mut self, scan: u16) {
+        if matches!(scan, 0x15b | 0x15c) {
+            self.swallowed[scan as usize] = true;
+        }
+    }
     pub fn sync_modifier_state(&mut self, scan: u16, down: bool) {
         if modifier_for_scan(scan).is_some() && (scan as usize) < self.physical.len() {
             self.physical[scan as usize] = down;
+            if self.caps_down && !trigger_required_held(self.caps_trigger_sides, self.modifiers()) {
+                self.cancel_transient();
+            }
         }
+    }
+    /// Physical state for recording, including a single modifier used as Caps.
+    pub fn recording_modifiers(&self) -> u16 {
+        let mut mask = 0;
+        for scan in [29, 0x11d, 42, 54, 56, 0x138, 0x15b, 0x15c] {
+            if self.physical[scan] {
+                let (generic, side) = modifier_for_scan(scan as u16).unwrap();
+                mask |= generic | side;
+            }
+        }
+        mask
     }
     pub fn modifiers(&self) -> u16 {
         let mut mask = 0;
@@ -673,6 +1109,7 @@ impl Engine {
         self.caps_down = false;
         self.caps_modifier_chord = false;
         self.caps_chord_modifiers = 0;
+        self.caps_trigger_sides = 0;
         self.sequence = None;
         self.momentary.fill(None);
     }
@@ -697,13 +1134,14 @@ impl Engine {
             return false;
         }
         let k = e.scan as usize;
+        let owned_repeat = e.down && self.physical[k] && self.swallowed[k];
         self.cancel_transient();
         self.physical[k] = e.down;
         if !e.down && self.swallowed[k] {
             self.swallowed[k] = false;
             true
         } else {
-            false
+            owned_repeat
         }
     }
     pub fn observe_passthrough(&mut self, scan: u16, down: bool) -> bool {
@@ -729,6 +1167,112 @@ impl Engine {
     pub fn sequence(&self) -> Option<(usize, usize)> {
         self.sequence.map(|(l, n, _)| (l, n))
     }
+    /// Resolve a Caps-layer mouse action without feeding synthetic mouse scans
+    /// into the keyboard state array.
+    pub fn caps_layer_held(&self) -> bool {
+        self.caps_down && !self.paused && !self.bypass
+    }
+    pub fn use_caps_for_mouse(&mut self) {
+        if self.caps_down {
+            self.caps_used = true;
+            self.caps_modifier_chord = false;
+            self.caps_chord_modifiers = 0;
+        }
+    }
+    pub fn mouse_down_binding(&mut self, scan: u16) -> Option<MouseActionMatch> {
+        if self.paused || self.bypass {
+            return None;
+        }
+        let caps_layer = self.caps_down;
+        if caps_layer {
+            self.use_caps_for_mouse();
+        }
+        let modifiers = self.modifiers();
+        let caps_modifiers = if caps_layer {
+            self.caps_trigger_sides
+        } else {
+            0
+        };
+        self.config
+            .layers
+            .iter()
+            .enumerate()
+            .find_map(|(i, layer)| {
+                (((caps_layer && layer.activation == Activation::Caps)
+                    || (!caps_layer && layer.activation == Activation::Always))
+                    && self.active_apps & (1 << i) != 0)
+                    .then(|| {
+                        layer
+                            .mouse_bindings
+                            .iter()
+                            .find(|(button, required, _)| {
+                                *button == scan
+                                    && mouse_modifiers_match(*required | caps_modifiers, modifiers)
+                            })
+                            .map(|(_, required, action)| MouseActionMatch {
+                                action: *action,
+                                modifiers: *required | caps_modifiers,
+                                caps_layer,
+                            })
+                    })
+                    .flatten()
+            })
+    }
+    pub fn mouse_down_action(&mut self, scan: u16) -> Option<usize> {
+        self.mouse_down_binding(scan).map(|matched| matched.action)
+    }
+    /// Resolve a fixed wheel direction for Caps or a non-empty modifier prefix.
+    /// The direction stays outside the keyboard state array and hook callbacks
+    /// only receive a prepared window action index.
+    pub fn wheel_binding(&mut self, scan: u16) -> Option<MouseActionMatch> {
+        if self.paused || self.bypass {
+            return None;
+        }
+        let caps_layer = self.caps_down;
+        if caps_layer {
+            self.use_caps_for_mouse();
+        }
+        let modifiers = self.modifiers();
+        let caps_modifiers = if caps_layer {
+            self.caps_trigger_sides
+        } else {
+            0
+        };
+        self.config
+            .layers
+            .iter()
+            .enumerate()
+            .find_map(|(i, layer)| {
+                (((caps_layer && layer.activation == Activation::Caps)
+                    || (!caps_layer && layer.activation == Activation::Always))
+                    && self.active_apps & (1 << i) != 0)
+                    .then(|| {
+                        layer
+                            .wheel_bindings
+                            .iter()
+                            .find(|(direction, required, _)| {
+                                *direction == scan
+                                    && mouse_modifiers_match(*required | caps_modifiers, modifiers)
+                            })
+                            .map(|(_, required, action)| MouseActionMatch {
+                                action: *action,
+                                modifiers: *required | caps_modifiers,
+                                caps_layer,
+                            })
+                    })
+                    .flatten()
+            })
+    }
+    pub fn mouse_drag_prefix_held(&self, caps_layer: bool, required: u16) -> bool {
+        if self.paused || self.bypass {
+            return false;
+        }
+        if caps_layer && !self.caps_layer_held() {
+            return false;
+        }
+        let modifiers = self.modifiers();
+        mouse_modifiers_match(required, modifiers)
+    }
     pub fn tick(&mut self, now: u64) -> bool {
         if self.sequence.is_some_and(|(_, _, t)| {
             now.saturating_sub(t) > self.config.profile.caps.sequence_timeout_ms as u64
@@ -748,7 +1292,16 @@ impl Engine {
         let repeat = self.physical[k];
         let isolated = e.down && matches!(k, 1 | 58) && self.quiescent();
         self.physical[k] = e.down;
+        if self.caps_down
+            && e.scan != self.config.caps_scan
+            && !trigger_required_held(self.caps_trigger_sides, self.modifiers())
+        {
+            self.cancel_transient();
+        }
         if self.bypass {
+            if e.down && repeat && self.swallowed[k] {
+                d.consume = true;
+            }
             if !e.down && self.swallowed[k] {
                 self.swallowed[k] = false;
                 d.consume = true
@@ -785,7 +1338,13 @@ impl Engine {
                 d.sequence_changed = true;
                 let short_tap = e.time_ms.saturating_sub(self.caps_since)
                     < self.config.profile.caps.timeout_ms as u64;
-                if !self.paused && short_tap && self.caps_modifier_chord && self.caps_used {
+                if self.config.caps_modifiers != 0 {
+                    // Required-member release cancels the gesture. A short anchor
+                    // release runs the configured tap without trigger modifiers.
+                    if !self.paused && !self.caps_used && short_tap {
+                        d.action = Some(self.config.tap);
+                    }
+                } else if !self.paused && short_tap && self.caps_modifier_chord && self.caps_used {
                     if self.config.swap_caps_escape {
                         d.tap_scan = Some(1);
                         d.tap_modifiers = self.caps_chord_modifiers;
@@ -809,11 +1368,17 @@ impl Engine {
             }
             return d;
         }
-        let mods = self.modifiers();
+        let mods = if self.caps_down {
+            strip_trigger_modifiers(self.modifiers(), self.caps_trigger_sides)
+        } else {
+            self.modifiers()
+        };
         if self.paused {
+            d.consume = repeat && self.swallowed[k];
             return d;
         }
         if self.config.swap_caps_escape
+            && self.config.caps_modifiers == 0
             && isolated
             && !self.caps_down
             && self.sequence.is_none()
@@ -825,6 +1390,15 @@ impl Engine {
             return d;
         }
         if e.scan == self.config.caps_scan {
+            if repeat {
+                d.consume = self.swallowed[k];
+                return d;
+            }
+            if self.config.caps_modifiers != 0
+                && !trigger_matches(self.config.caps_modifiers, self.modifiers())
+            {
+                return d;
+            }
             let modifier_held = self.modifiers() != 0;
             let other_key_held =
                 self.physical.iter().enumerate().any(|(scan, down)| {
@@ -834,7 +1408,24 @@ impl Engine {
             d.consume = true;
             if !self.caps_down {
                 self.caps_down = true;
-                self.caps_used = modifier_held || other_key_held || repeat;
+                self.caps_trigger_sides = 0;
+                for (generic, sides) in [(1, 48), (2, 192), (4, 768), (8, 3072)] {
+                    let required = self.config.caps_modifiers;
+                    self.caps_trigger_sides |= if required & generic != 0 {
+                        generic
+                    } else {
+                        required & sides
+                    };
+                }
+                #[cfg(debug_assertions)]
+                {
+                    self.chord_key_pressed = false;
+                }
+                self.caps_used = if self.config.caps_modifiers != 0 {
+                    other_key_held || repeat
+                } else {
+                    modifier_held || other_key_held || repeat
+                };
                 self.caps_modifier_chord = modifier_held && !other_key_held;
                 self.caps_chord_modifiers = self.delivered_modifiers();
                 self.caps_since = e.time_ms
@@ -843,6 +1434,10 @@ impl Engine {
         }
         if self.caps_down {
             self.caps_used = true;
+            #[cfg(debug_assertions)]
+            {
+                self.chord_key_pressed = true;
+            }
             if modifier_for_scan(e.scan).is_some() {
                 self.caps_modifier_chord = true;
                 self.caps_chord_modifiers |= self.delivered_modifiers();

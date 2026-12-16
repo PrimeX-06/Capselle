@@ -5,7 +5,7 @@ use windows_sys::Win32::UI::{Controls::*, Input::KeyboardAndMouse::*};
 const WIDTH: i32 = 248;
 const HEIGHT: i32 = 228;
 const ROW_HEIGHT: i32 = 38;
-const ITEMS: [(i32, u32, &str, [&str; 4]); 4] = [
+const ITEMS: [(i32, u32, &str, [&str; 7]); 4] = [
     (
         58,
         TRAY_SETTINGS,
@@ -15,13 +15,24 @@ const ITEMS: [(i32, u32, &str, [&str; 4]); 4] = [
             "打开 Capselle",
             "開啟 Capselle",
             "開啟 Capselle",
+            "Capselleを開く",
+            "Abrir Capselle",
+            "Ouvrir Capselle",
         ],
     ),
     (
         96,
         TRAY_KEYS,
         "\u{E765}",
-        ["Key Editor", "键位编辑", "鍵位編輯", "按鍵編輯"],
+        [
+            "Key Editor",
+            "键位编辑",
+            "鍵位編輯",
+            "按鍵編輯",
+            "キー編集",
+            "Editor de teclas",
+            "Éditeur de touches",
+        ],
     ),
     (
         134,
@@ -32,6 +43,9 @@ const ITEMS: [(i32, u32, &str, [&str; 4]); 4] = [
             "重启输入服务",
             "重新啟動輸入服務",
             "重新啟動輸入服務",
+            "入力サービスを再起動",
+            "Reiniciar el servicio de entrada",
+            "Redémarrer le service de saisie",
         ],
     ),
     (
@@ -43,6 +57,9 @@ const ITEMS: [(i32, u32, &str, [&str; 4]); 4] = [
             "退出 Capselle",
             "結束 Capselle",
             "結束 Capselle",
+            "Capselleを終了",
+            "Salir de Capselle",
+            "Quitter Capselle",
         ],
     ),
 ];
@@ -304,9 +321,25 @@ impl MenuState {
                 400,
                 secondary,
                 if self.paused {
-                    language.text("Paused", "已暂停", "已暫停", "已暫停")
+                    language.text_localized(
+                        "Paused",
+                        "已暂停",
+                        "已暫停",
+                        "已暫停",
+                        "一時停止中",
+                        "En pausa",
+                        "En pause",
+                    )
                 } else {
-                    language.text("Running", "运行中", "運作中", "執行中")
+                    language.text_localized(
+                        "Running",
+                        "运行中",
+                        "運作中",
+                        "執行中",
+                        "実行中",
+                        "En ejecución",
+                        "En cours",
+                    )
                 },
             );
             SetDCBrushColor(dc, color(0xdddddf, 0x414146));
@@ -322,7 +355,8 @@ impl MenuState {
                     brush,
                 );
             }
-            for (index, &(top, _, glyph, [en, cn, hk, tw])) in ITEMS.iter().enumerate() {
+            for (index, &(top, _, glyph, [en, cn, hk, tw, ja, es, fr])) in ITEMS.iter().enumerate()
+            {
                 if self.selected.get() == Some(index) {
                     let pressed = self.pressed.get() == Some(index);
                     SetDCBrushColor(
@@ -361,7 +395,7 @@ impl MenuState {
                     14,
                     400,
                     text,
-                    language.text(en, cn, hk, tw),
+                    language.text_localized(en, cn, hk, tw, ja, es, fr),
                 );
             }
             RestoreDC(dc, saved);

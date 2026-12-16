@@ -1,7 +1,7 @@
 use capselle_engine::{CompiledProfile, Diagnostic, Engine, Severity, compile_with_options};
 use capselle_model::*;
 use capselle_windows::{
-    protocol::{CapturedKey, Request, Response, Status},
+    protocol::{CaptureMode, CapturedKey, Request, Response, Status},
     *,
 };
 use std::{
@@ -186,56 +186,19 @@ fn run_agent() -> std::result::Result<(), String> {
             }
         })
         .map_err(|e| e.to_string())?;
-    let initial_hwnd = foreground_window();
-    if initial_hwnd != 0 {
-        let (exe, title, _) = foreground_info(initial_hwnd);
-        let bypass = is_settings_executable(&exe);
-        let mask = if bypass {
-            0
-        } else {
-            Engine::app_mask(&compiled, &exe, &title)
-        };
-        let _ = hooks.controller.send(HookControl::Foreground {
-            mask,
-            hwnd: initial_hwnd,
-            bypass,
-        });
-    } else {
-        let _ = hooks.controller.send(HookControl::Foreground {
-            mask: 0,
-            hwnd: 0,
-            bypass: true,
-        });
-    }
+    update_foreground(&state, &hooks.controller, foreground_window());
     if explicit_show || (!hidden && !settings.start_hidden) {
         let _ = show_settings(requested_cheatsheet);
     }
     let mut applied_settings = settings;
     let mut session = SessionRecovery::default();
     let mut refresh_at = std::time::Instant::now();
+    let mut window_error_sequence = 0;
     'agent: loop {
         match host.next_event() {
             NativeEvent::Quit => break,
             NativeEvent::Foreground(hwnd) => {
-                if hwnd != 0 {
-                    let (exe, title, _) = foreground_info(hwnd);
-                    let active = state.profile.read().unwrap().clone();
-                    let bypass = is_settings_executable(&exe);
-                    let mask = if bypass {
-                        0
-                    } else {
-                        Engine::app_mask(&active, &exe, &title)
-                    };
-                    let _ = hooks
-                        .controller
-                        .send(HookControl::Foreground { mask, hwnd, bypass });
-                } else {
-                    let _ = hooks.controller.send(HookControl::Foreground {
-                        mask: 0,
-                        hwnd,
-                        bypass: true,
-                    });
-                }
+                update_foreground(&state, &hooks.controller, hwnd);
             }
             NativeEvent::Sequence => {
                 let hint = hooks.sequence.lock().ok().and_then(|v| v.clone());
@@ -255,6 +218,10 @@ fn run_agent() -> std::result::Result<(), String> {
             }
             NativeEvent::Tick(1) => host.sequence_hint(None),
             NativeEvent::Tick(2) => {
+                // Recover from a dropped foreground notification or a full control queue.
+                if !FOREGROUND_READY.load(Ordering::Acquire) && input_desktop_active() {
+                    update_foreground(&state, &hooks.controller, foreground_window());
+                }
                 if let Some(result) =
                     session.recover(std::time::Instant::now(), input_desktop_active, || {
                         hooks.controller.recover_session()
@@ -274,6 +241,15 @@ fn run_agent() -> std::result::Result<(), String> {
                     &mut refresh_at,
                 ) {
                     break 'agent;
+                }
+                if let Some(report) = hooks.window_errors.last_error() {
+                    if report.sequence != window_error_sequence {
+                        window_error_sequence = report.sequence;
+                        *state.last_error.lock().unwrap() = Some(format!(
+                            "Window operation {}: {:?}",
+                            report.operation.0, report.error
+                        ));
+                    }
                 }
                 host.set_language(current_language());
                 host.set_tray(state.tray_wanted.load(Ordering::Relaxed));
@@ -335,6 +311,8 @@ fn run_agent() -> std::result::Result<(), String> {
     }
     host.sequence_hint(None);
     drop(hooks);
+    #[cfg(debug_assertions)]
+    let _ = caps_trace::control(&root, Some(false));
     drop(host);
     if state.shutdown_requested.load(Ordering::Relaxed) {
         close_settings_windows();
@@ -398,6 +376,28 @@ fn profile_error(diagnostics: &[Diagnostic], message: &str) -> String {
         detail.push_str(&format!(" {}/{}", source.layer, source.binding));
     }
     format!("{message} ({detail})")
+}
+fn update_foreground(state: &AgentState, controller: &HookController, hwnd: isize) {
+    let (exe, title, _) = if hwnd == 0 {
+        Default::default()
+    } else {
+        foreground_info(hwnd)
+    };
+    #[cfg(debug_assertions)]
+    caps_trace::foreground(hwnd, &exe);
+    let bypass = hwnd == 0 || is_settings_executable(&exe);
+    let mask = if bypass {
+        0
+    } else {
+        Engine::app_mask(&state.profile.read().unwrap(), &exe, &title)
+    };
+    if controller
+        .send(HookControl::Foreground { mask, hwnd, bypass })
+        .is_err()
+    {
+        FOREGROUND_READY.store(false, Ordering::Release);
+        state.queue_dropped.fetch_add(1, Ordering::Relaxed);
+    }
 }
 fn is_settings_executable(path: &str) -> bool {
     std::env::current_exe().is_ok_and(|executable| {
@@ -586,6 +586,19 @@ fn handle_request(
 ) -> Response {
     let ui = is_ui_client(pid);
     let result = match request {
+        #[cfg(debug_assertions)]
+        Request::CapsTrace { enabled } => {
+            let result = if ui {
+                caps_trace::control(&config_dir(), enabled)
+            } else {
+                Err(client_rejected_message().into())
+            };
+            return Response {
+                ok: result.is_ok(),
+                message: result.unwrap_or_else(|error| error),
+                status: None,
+            };
+        }
         Request::Status => {
             return Response {
                 ok: true,
@@ -603,15 +616,31 @@ fn handle_request(
             Ok(())
         }
         Request::RestartHook => controller.restart(),
-        Request::BeginCapture { binding } => {
-            let valid_binding = matches!(binding.as_str(), "caps-key" | "draft-key")
-                || state.profile.read().ok().is_some_and(|p| {
-                    p.profile
-                        .layers
-                        .iter()
-                        .flat_map(|l| &l.bindings)
-                        .any(|b| b.id == binding)
-                });
+        Request::BeginCapture { binding, mode } => {
+            let valid_binding = match mode {
+                CaptureMode::Key => {
+                    matches!(binding.as_str(), "caps-key" | "draft-key")
+                        || state.profile.read().ok().is_some_and(|p| {
+                            p.profile
+                                .layers
+                                .iter()
+                                .flat_map(|l| &l.bindings)
+                                .any(|b| b.id == binding)
+                        })
+                }
+                CaptureMode::WindowPrefix => binding
+                    .strip_prefix("window-prefix:")
+                    .and_then(|id| id.split_once('.'))
+                    .is_some_and(|(_, action)| {
+                        matches!(
+                            action,
+                            "window.move"
+                                | "window.resize"
+                                | "window.opacity_up"
+                                | "window.opacity_down"
+                        )
+                    }),
+            };
             if !ui || !valid_binding {
                 Err(current_language()
                     .text(
@@ -624,7 +653,8 @@ fn handle_request(
             } else {
                 controller.send(HookControl::Capture {
                     enabled: true,
-                    allow_modifier: binding == "caps-key",
+                    mode,
+                    allow_modifier: mode == CaptureMode::Key && binding == "caps-key",
                 })
             }
         }
@@ -632,8 +662,16 @@ fn handle_request(
             if ui {
                 controller.send(HookControl::Capture {
                     enabled: false,
+                    mode: CaptureMode::Key,
                     allow_modifier: false,
                 })
+            } else {
+                Err(client_rejected_message().into())
+            }
+        }
+        Request::SubmitCapture => {
+            if ui {
+                controller.send(HookControl::SubmitCapture)
             } else {
                 Err(client_rejected_message().into())
             }
@@ -681,7 +719,6 @@ fn status(state: &AgentState, include_capture: bool) -> Status {
         .read()
         .map(|p| p.profile.id.clone())
         .unwrap_or_default();
-    let scan = CAPTURE_SCAN.load(Ordering::Relaxed) as u16;
     Status {
         running: !state.exit.load(Ordering::Relaxed),
         paused: PAUSED.load(Ordering::Relaxed),
@@ -702,9 +739,15 @@ fn status(state: &AgentState, include_capture: bool) -> Status {
         hook_installs: HOOK_INSTALLS.load(Ordering::Relaxed) as u32,
         private_bytes: private,
         working_set: working,
-        captured: (include_capture && scan != 0).then_some(CapturedKey {
-            scan_code: scan,
+        captured: (include_capture && CAPTURE_COMPLETE.load(Ordering::Acquire)).then_some(CapturedKey {
+            scan_code: CAPTURE_SCAN.load(Ordering::Relaxed) as u16,
             modifier_mask: CAPTURE_MODIFIERS.load(Ordering::Relaxed) as u16,
+            mode: if CAPTURE_WINDOW_PREFIX.load(Ordering::Relaxed) {
+                CaptureMode::WindowPrefix
+            } else {
+                CaptureMode::Key
+            },
+            caps: CAPTURE_CAPS.load(Ordering::Relaxed),
         }),
         capture_cancelled: include_capture && CAPTURE_CANCELLED.load(Ordering::Relaxed),
     }
@@ -723,6 +766,9 @@ fn execute(
     state: &AgentState,
 ) -> std::result::Result<(), String> {
     match action {
+        Action::Builtin { id } if id.starts_with("window.") => {
+            Err("Window actions require a direct Caps + mouse binding.".into())
+        }
         Action::Builtin { .. } => Ok(()),
         Action::ActionSequence { actions } => {
             for a in actions {

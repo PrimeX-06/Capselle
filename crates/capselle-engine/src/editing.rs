@@ -35,6 +35,7 @@ pub fn replace_recorded_chord(
     let mut draft = profile.clone();
     if binding_id == "caps-key" {
         draft.caps.physical_key = chord.key;
+        draft.caps.modifiers = chord.modifiers;
     } else {
         let binding = draft
             .binding_mut(binding_id)

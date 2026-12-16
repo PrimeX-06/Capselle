@@ -1,3 +1,4 @@
+use crate::protocol::CaptureMode;
 use capselle_engine::{CompiledProfile, Engine, KeyEvent, Output};
 use capselle_model::{Action, Language, key_name, localized_actions};
 use std::{
@@ -29,6 +30,9 @@ pub static HOOK_INSTALLS: AtomicU64 = AtomicU64::new(0);
 pub static LATENCY_BINS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
 pub static CAPTURE_SCAN: AtomicU64 = AtomicU64::new(0);
 pub static CAPTURE_MODIFIERS: AtomicU64 = AtomicU64::new(0);
+pub static CAPTURE_COMPLETE: AtomicBool = AtomicBool::new(false);
+pub static CAPTURE_CAPS: AtomicBool = AtomicBool::new(false);
+pub static CAPTURE_WINDOW_PREFIX: AtomicBool = AtomicBool::new(false);
 pub static CAPTURE_CANCELLED: AtomicBool = AtomicBool::new(false);
 pub static INPUT_FAILED: AtomicBool = AtomicBool::new(false);
 
@@ -60,8 +64,10 @@ pub enum HookControl {
     SuspendSession,
     Capture {
         enabled: bool,
+        mode: CaptureMode,
         allow_modifier: bool,
     },
+    SubmitCapture,
     Restart {
         paused: Option<bool>,
         reply: SyncSender<Result<(), String>>,
@@ -119,17 +125,172 @@ pub const CONTROL_MESSAGE: u32 = WM_APP + 45;
 pub const FOREGROUND_MESSAGE: u32 = WM_APP + 46;
 struct HookState {
     engine: Engine,
+    // Use the VK Windows actually delivered (layout and NumLock dependent).
+    virtual_keys: [u8; 512],
     work: SyncSender<HookWork>,
     pending: Option<Arc<CompiledProfile>>,
     capturing: bool,
+    capture_mode: CaptureMode,
     allow_modifier_capture: bool,
-    capture_was_paused: bool,
+    window_prefix_capture: WindowPrefixCapture,
+    capture_started: Option<Instant>,
+    deferred_win: Option<DeferredWin>,
     user_paused: bool,
     session_suspended: bool,
+    window_input: crate::window_ops::WindowInput,
+    foreground_target: Option<crate::window_ops::TargetIdentity>,
+    drag: Option<ActiveDrag>,
+    mouse_state: capselle_engine::mouse::MouseState,
+    drag_point: crate::window_ops::ScreenPoint,
+    pending_wheels: [Option<PendingWheel>; 8],
 }
+#[derive(Clone, Copy)]
+struct DeferredWin {
+    scan: u16,
+    used: bool,
+}
+
+impl HookState {
+    fn finish_capture(&mut self) {
+        if !CAPTURE_COMPLETE.load(Ordering::Acquire) {
+            CAPTURE_CANCELLED.store(true, Ordering::Release);
+        }
+        self.capturing = false;
+        self.capture_started = None;
+        self.capture_mode = CaptureMode::Key;
+        self.allow_modifier_capture = false;
+    }
+
+    fn use_window_prefix(&mut self, modifiers: u16) -> u16 {
+        if let Some(win) = &mut self.deferred_win {
+            win.used = true;
+            return modifiers & !(8 | 1024 | 2048);
+        }
+        modifiers
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct WindowPrefixCapture {
+    held_modifiers: u16,
+    selected_modifiers: u16,
+    caps_held: bool,
+    caps: bool,
+    caps_owned: bool,
+    invalid: bool,
+}
+impl WindowPrefixCapture {
+    fn held(self) -> bool {
+        self.held_modifiers != 0 || self.caps_held
+    }
+}
+struct PrefixCaptureStep {
+    consume: bool,
+    complete: Option<(u16, bool)>,
+    reject: bool,
+}
+
+fn update_window_prefix_capture(
+    capture: &mut WindowPrefixCapture,
+    event: KeyEvent,
+    caps_scan: u16,
+) -> PrefixCaptureStep {
+    let is_caps = event.scan == caps_scan;
+    let modifier = (!is_caps)
+        .then(|| capselle_model::modifier_for_scan(event.scan))
+        .flatten();
+    if !is_caps && modifier.is_none() {
+        if event.down {
+            capture.invalid = true;
+        }
+        return PrefixCaptureStep {
+            consume: false,
+            complete: None,
+            reject: event.down,
+        };
+    }
+
+    if is_caps {
+        capture.caps = true;
+        capture.caps_held = event.down;
+        capture.caps_owned = event.down;
+    } else if let Some((generic, side)) = modifier {
+        if event.down {
+            capture.held_modifiers |= side;
+            capture.selected_modifiers |= generic;
+        } else {
+            capture.held_modifiers &= !side;
+        }
+    }
+
+    let complete =
+        (!capture.held() && !capture.invalid).then_some((capture.selected_modifiers, capture.caps));
+    PrefixCaptureStep {
+        consume: is_caps,
+        complete,
+        reject: false,
+    }
+}
+
+fn publish_window_prefix_capture(modifiers: u16, caps: bool) {
+    CAPTURE_SCAN.store(0, Ordering::Relaxed);
+    CAPTURE_MODIFIERS.store(modifiers as u64, Ordering::Relaxed);
+    CAPTURE_CAPS.store(caps, Ordering::Relaxed);
+    CAPTURE_COMPLETE.store(true, Ordering::Release);
+    unsafe {
+        PostThreadMessageW(GetCurrentThreadId(), FOREGROUND_MESSAGE, 0, 0);
+    }
+}
+#[derive(Clone, Copy)]
+struct ActiveDrag {
+    pending_start: Option<crate::window_ops::ScreenPoint>,
+    id: crate::window_ops::OperationId,
+    modifiers: u16,
+    caps_layer: bool,
+}
+#[derive(Clone, Copy)]
+struct PendingWheel {
+    target: crate::window_ops::TargetIdentity,
+    action: crate::window_ops::WindowAction,
+    generation: u64,
+    delta: u32,
+}
+const WHEEL_DELTA: u32 = 120;
+const MAX_PENDING_WHEEL_DELTA: u32 = WHEEL_DELTA * 32;
 thread_local! {static STATE:RefCell<Option<HookState>>=const{RefCell::new(None)};}
+fn cancel_drag(s: &mut HookState) {
+    if let Some(drag) = s.drag.take() {
+        s.window_input.cancel_drag(drag.id);
+    }
+    let _ = s.window_input.invalidate();
+    s.mouse_state.cancel();
+}
+fn drain_pending_wheels(s: &mut HookState) {
+    let generation = s.window_input.generation();
+    for slot in &mut s.pending_wheels {
+        let Some(pending) = slot.as_mut() else {
+            continue;
+        };
+        if pending.generation != generation {
+            *slot = None;
+            continue;
+        }
+        while pending.delta >= WHEEL_DELTA {
+            if s.window_input
+                .execute(pending.action, pending.target, pending.generation)
+                .is_err()
+            {
+                return;
+            }
+            pending.delta -= WHEEL_DELTA;
+        }
+        if pending.delta == 0 {
+            *slot = None;
+        }
+    }
+}
 fn apply_pending(s: &mut HookState) {
-    if s.engine.quiescent() && !s.capturing {
+    if s.engine.quiescent() && s.mouse_state.quiescent() && !s.capturing {
         if let Some(config) = s.pending.take() {
             let paused = s.engine.paused;
             if s.engine.replace(config) {
@@ -147,17 +308,47 @@ fn recover_input(s: &mut HookState, paused: Option<bool>, is_down: impl FnMut(u1
     if s.capturing {
         CAPTURE_SCAN.store(0, Ordering::Relaxed);
         CAPTURE_MODIFIERS.store(0, Ordering::Relaxed);
+        CAPTURE_COMPLETE.store(false, Ordering::Relaxed);
+        CAPTURE_CAPS.store(false, Ordering::Relaxed);
         CAPTURE_CANCELLED.store(true, Ordering::Relaxed);
     }
     s.capturing = false;
+    s.capture_mode = CaptureMode::Key;
     s.allow_modifier_capture = false;
+    let caps_owned = s.window_prefix_capture.caps_owned;
+    s.window_prefix_capture = WindowPrefixCapture {
+        caps_owned,
+        caps_held: caps_owned,
+        ..WindowPrefixCapture::default()
+    };
+    CAPTURE_WINDOW_PREFIX.store(false, Ordering::Relaxed);
     s.session_suspended = false;
+    cancel_drag(s);
+    s.deferred_win = None;
     s.engine.reconcile_released(is_down);
     s.engine.pause(s.user_paused);
     INPUT_FAILED.store(false, Ordering::Relaxed);
     PAUSED.store(s.engine.paused, Ordering::Relaxed);
     PHYSICAL_MODIFIERS.store(s.engine.delivered_modifiers() as u64, Ordering::Relaxed);
     apply_pending(s);
+}
+
+fn window_action(action: capselle_engine::WindowOp) -> Option<crate::window_ops::WindowAction> {
+    use crate::window_ops::WindowAction;
+    use capselle_engine::WindowOp as EngineAction;
+    Some(match action {
+        EngineAction::Move => WindowAction::Move,
+        EngineAction::Resize => WindowAction::Resize,
+        EngineAction::SnapLeft => WindowAction::SnapLeft,
+        EngineAction::SnapRight => WindowAction::SnapRight,
+        EngineAction::MaximizeRestore => WindowAction::MaximizeRestore,
+        EngineAction::PreviousMonitor => WindowAction::PreviousMonitor,
+        EngineAction::NextMonitor => WindowAction::NextMonitor,
+        EngineAction::ToggleTopmost => WindowAction::ToggleTopmost,
+        EngineAction::Minimize => WindowAction::Minimize,
+        EngineAction::OpacityUp => WindowAction::OpacityUp,
+        EngineAction::OpacityDown => WindowAction::OpacityDown,
+    })
 }
 
 fn physical_key_down(scan: u16) -> bool {
@@ -199,6 +390,8 @@ pub fn input_desktop_active() -> bool {
 }
 pub struct HookSession {
     hook: HHOOK,
+    mouse_hook: HHOOK,
+    _window_worker: crate::window_ops::WindowWorker,
     receiver: Receiver<HookControl>,
     pub controller: HookController,
     pub installs: u32,
@@ -212,21 +405,53 @@ impl HookSession {
         let thread_id = unsafe { GetCurrentThreadId() };
         let mut msg = MSG::default();
         unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE) };
+        let mut worker = crate::window_ops::WindowWorker::spawn().map_err(|e| e.to_string())?;
+        let window_input = worker
+            .take_input()
+            .ok_or("window worker input unavailable")?;
         STATE.with(|s| {
             *s.borrow_mut() = Some(HookState {
                 engine: Engine::new(config),
+                virtual_keys: [0; 512],
                 work,
                 pending: None,
                 capturing: false,
+                capture_mode: CaptureMode::Key,
                 allow_modifier_capture: false,
-                capture_was_paused: false,
+                window_prefix_capture: WindowPrefixCapture::default(),
+                capture_started: None,
+                deferred_win: None,
                 user_paused: false,
                 session_suspended: false,
+                window_input,
+                foreground_target: None,
+                drag: None,
+                mouse_state: capselle_engine::mouse::MouseState::default(),
+                drag_point: crate::window_ops::ScreenPoint::default(),
+                pending_wheels: [None; 8],
             })
         });
-        let hook = install_hook()?;
+        let hook = match install_hook() {
+            Ok(hook) => hook,
+            Err(error) => {
+                STATE.with(|s| *s.borrow_mut() = None);
+                return Err(error);
+            }
+        };
+        let mouse_hook = match install_mouse_hook() {
+            Ok(hook) => hook,
+            Err(error) => {
+                unsafe {
+                    UnhookWindowsHookEx(hook);
+                }
+                STATE.with(|s| *s.borrow_mut() = None);
+                return Err(error);
+            }
+        };
         Ok(Self {
             hook,
+            mouse_hook,
+            _window_worker: worker,
             receiver,
             controller: HookController { thread_id, tx },
             installs: 1,
@@ -252,13 +477,34 @@ impl HookSession {
                     }
                     // Both hooks run on this thread. Replace the old one before
                     // pumping more events, and keep it if installation fails.
-                    let result = install_hook().map(|replacement| {
-                        unsafe { UnhookWindowsHookEx(self.hook) };
-                        self.hook = replacement;
-                        self.installs += 1;
-                        HOOK_INSTALLS.store(self.installs as u64, Ordering::Relaxed);
+                    STATE.with(|slot| {
+                        if let Some(s) = slot.borrow_mut().as_mut() {
+                            cancel_drag(s);
+                        }
                     });
+                    let result =
+                        install_hook().and_then(|replacement| match install_mouse_hook() {
+                            Ok(mouse) => {
+                                unsafe {
+                                    UnhookWindowsHookEx(self.hook);
+                                    UnhookWindowsHookEx(self.mouse_hook);
+                                }
+                                self.hook = replacement;
+                                self.mouse_hook = mouse;
+                                self.installs += 1;
+                                HOOK_INSTALLS.store(self.installs as u64, Ordering::Relaxed);
+                                Ok(())
+                            }
+                            Err(error) => {
+                                unsafe {
+                                    UnhookWindowsHookEx(replacement);
+                                }
+                                Err(error)
+                            }
+                        });
                     if result.is_ok() {
+                        #[cfg(debug_assertions)]
+                        crate::caps_trace::restart();
                         STATE.with(|slot| {
                             if let Some(s) = slot.borrow_mut().as_mut() {
                                 recover_input(s, paused, physical_key_down);
@@ -272,27 +518,56 @@ impl HookSession {
                 c => STATE.with(|s| {
                     if let Some(s) = s.borrow_mut().as_mut() {
                         match c {
-                            HookControl::Replace(c) => s.pending = Some(c),
+                            HookControl::Replace(c) => {
+                                cancel_drag(s);
+                                s.pending = Some(c);
+                            }
                             HookControl::Foreground { mask, hwnd, bypass } => {
+                                if hwnd != crate::foreground_window() {
+                                    FOREGROUND_READY.store(false, Ordering::Release);
+                                    cancel_drag(s);
+                                    return;
+                                }
                                 FOREGROUND.store(hwnd, Ordering::Relaxed);
+                                cancel_drag(s);
+                                let hwnd = hwnd as HWND;
+                                let mut process_id = 0;
+                                let thread_id = if hwnd.is_null() {
+                                    0
+                                } else {
+                                    unsafe { GetWindowThreadProcessId(hwnd, &mut process_id) }
+                                };
+                                s.foreground_target = (process_id != 0 && thread_id != 0)
+                                    .then_some(crate::window_ops::TargetIdentity {
+                                        hwnd: hwnd as isize,
+                                        process_id,
+                                        thread_id,
+                                    });
                                 s.engine.set_app_mask(mask);
                                 s.engine.set_bypass(bypass);
                                 FOREGROUND_READY.store(true, Ordering::Release)
                             }
                             HookControl::Pause(p) => {
                                 s.user_paused = p;
-                                if s.capturing {
-                                    s.capture_was_paused = p;
-                                }
-                                s.engine.pause(p || s.session_suspended || s.capturing);
+
+                                cancel_drag(s);
+                                s.engine.pause(p || s.session_suspended);
                                 PAUSED.store(s.engine.paused, Ordering::Relaxed)
                             }
                             HookControl::SuspendSession => {
+                                #[cfg(debug_assertions)]
+                                crate::caps_trace::suspend();
                                 s.session_suspended = true;
+                                cancel_drag(s);
                                 if s.capturing {
                                     s.capturing = false;
+                                    s.capture_mode = CaptureMode::Key;
                                     s.allow_modifier_capture = false;
                                     CAPTURE_SCAN.store(0, Ordering::Relaxed);
+                                    CAPTURE_MODIFIERS.store(0, Ordering::Relaxed);
+                                    CAPTURE_COMPLETE.store(false, Ordering::Relaxed);
+                                    CAPTURE_CAPS.store(false, Ordering::Relaxed);
+                                    CAPTURE_WINDOW_PREFIX.store(false, Ordering::Relaxed);
                                     CAPTURE_CANCELLED.store(true, Ordering::Relaxed);
                                 }
                                 s.engine.pause(true);
@@ -300,25 +575,46 @@ impl HookSession {
                             }
                             HookControl::Capture {
                                 enabled: true,
+                                mode,
                                 allow_modifier,
                             } => {
-                                if !s.session_suspended && s.engine.quiescent() {
+                                if !s.session_suspended
+                                    && s.engine.quiescent()
+                                    && s.mouse_state.quiescent()
+                                    && !s.window_prefix_capture.caps_owned
+                                {
                                     s.capturing = true;
+                                    s.capture_mode = mode;
                                     s.allow_modifier_capture = allow_modifier;
-                                    s.capture_was_paused = s.engine.paused;
-                                    s.engine.pause(true);
+                                    s.window_prefix_capture = WindowPrefixCapture::default();
+                                    // Capture has its own input path. Never latch its temporary
+                                    // suppression into the persistent user pause state.
+                                    s.capture_started = Some(Instant::now());
+                                    s.engine.cancel_transient();
                                     CAPTURE_SCAN.store(0, Ordering::Relaxed);
+                                    CAPTURE_MODIFIERS.store(0, Ordering::Relaxed);
+                                    CAPTURE_COMPLETE.store(false, Ordering::Relaxed);
+                                    CAPTURE_CAPS.store(false, Ordering::Relaxed);
+                                    CAPTURE_WINDOW_PREFIX.store(
+                                        mode == CaptureMode::WindowPrefix,
+                                        Ordering::Relaxed,
+                                    );
                                     CAPTURE_CANCELLED.store(false, Ordering::Relaxed)
+                                } else {
+                                    CAPTURE_COMPLETE.store(false, Ordering::Release);
+                                    CAPTURE_CANCELLED.store(true, Ordering::Release);
                                 }
                             }
                             HookControl::Capture { enabled: false, .. } if s.capturing => {
-                                if CAPTURE_SCAN.load(Ordering::Relaxed) == 0 {
-                                    CAPTURE_CANCELLED.store(true, Ordering::Relaxed);
-                                }
-                                s.capturing = false;
-                                s.allow_modifier_capture = false;
-                                s.engine.pause(s.capture_was_paused);
-                                PAUSED.store(s.engine.paused, Ordering::Relaxed)
+                                s.finish_capture();
+                            }
+                            HookControl::SubmitCapture
+                                if s.capturing
+                                    && s.capture_mode == CaptureMode::WindowPrefix
+                                    && !CAPTURE_COMPLETE.load(Ordering::Relaxed)
+                                    && !CAPTURE_CANCELLED.load(Ordering::Relaxed) =>
+                            {
+                                publish_window_prefix_capture(0, false);
                             }
                             _ => {}
                         }
@@ -327,20 +623,35 @@ impl HookSession {
                 }),
             }
         }
+        STATE.with(|slot| {
+            if let Some(s) = slot.borrow_mut().as_mut() {
+                apply_pending(s);
+            }
+        });
         !stop
     }
     pub fn cancel_transient(&self) {
         STATE.with(|s| {
             if let Some(s) = s.borrow_mut().as_mut() {
+                cancel_drag(s);
                 s.engine.cancel_transient()
             }
         })
     }
     pub fn tick(&self) -> bool {
         STATE.with(|s| {
-            s.borrow_mut()
-                .as_mut()
-                .is_some_and(|s| s.engine.tick(unsafe { GetTickCount64() }))
+            s.borrow_mut().as_mut().is_some_and(|s| {
+                if s.capturing
+                    && (CAPTURE_COMPLETE.load(Ordering::Acquire)
+                        || CAPTURE_CANCELLED.load(Ordering::Acquire)
+                        || s.capture_started
+                            .is_some_and(|start| start.elapsed().as_secs() >= 30))
+                {
+                    s.finish_capture();
+                }
+                drain_pending_wheels(s);
+                s.engine.tick(unsafe { GetTickCount64() })
+            })
         })
     }
     fn sequence_key(&self) -> Option<(usize, usize, Language)> {
@@ -417,12 +728,16 @@ impl Drop for HookSession {
             if !self.hook.is_null() {
                 UnhookWindowsHookEx(self.hook);
             }
+            if !self.mouse_hook.is_null() {
+                UnhookWindowsHookEx(self.mouse_hook);
+            }
         }
         STATE.with(|s| *s.borrow_mut() = None);
     }
 }
 pub struct HookService {
     pub controller: HookController,
+    pub window_errors: crate::window_ops::WindowErrors,
     pub sequence: Arc<Mutex<Option<String>>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -442,7 +757,8 @@ impl HookService {
                         return;
                     }
                 };
-                let _ = tx.send(Ok(hook.controller.clone()));
+                let _ = tx.send(Ok((hook.controller.clone(), hook._window_worker.errors())));
+                let maintenance = unsafe { SetTimer(std::ptr::null_mut(), 0, 50, None) };
                 let mut timer = 0;
                 let mut last_sequence = None;
                 loop {
@@ -483,6 +799,11 @@ impl HookService {
                         DispatchMessageW(&msg);
                     }
                 }
+                if maintenance != 0 {
+                    unsafe {
+                        KillTimer(std::ptr::null_mut(), maintenance);
+                    }
+                }
                 if timer != 0 {
                     unsafe {
                         KillTimer(std::ptr::null_mut(), timer);
@@ -490,9 +811,10 @@ impl HookService {
                 }
             })
             .map_err(|e| e.to_string())?;
-        let controller = rx.recv().map_err(|e| e.to_string())??;
+        let (controller, window_errors) = rx.recv().map_err(|e| e.to_string())??;
         Ok(Self {
             controller,
+            window_errors,
             sequence,
             handle: Some(handle),
         })
@@ -504,6 +826,21 @@ impl Drop for HookService {
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
+    }
+}
+fn install_mouse_hook() -> Result<HHOOK, String> {
+    let h = unsafe {
+        SetWindowsHookExW(
+            WH_MOUSE_LL,
+            Some(mouse_proc),
+            GetModuleHandleW(std::ptr::null()),
+            0,
+        )
+    };
+    if h.is_null() {
+        Err(std::io::Error::last_os_error().to_string())
+    } else {
+        Ok(h)
     }
 }
 fn install_hook() -> Result<HHOOK, String> {
@@ -521,6 +858,265 @@ fn install_hook() -> Result<HHOOK, String> {
         Ok(h)
     }
 }
+// A tagged, unassigned virtual key prevents a used Win/Alt prefix from
+// opening Start or the menu bar. Ordinary modifier presses pass through.
+fn mark_menu_modifier_used(modifiers: u16) {
+    if modifiers & (4 | 8 | 256 | 512 | 1024 | 2048) == 0 {
+        return;
+    }
+    let batch = [0, KEYEVENTF_KEYUP].map(|flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: 0xe8,
+                dwFlags: flags,
+                dwExtraInfo: crate::INJECTED_TAG,
+                ..Default::default()
+            },
+        },
+    });
+    unsafe {
+        if SendInput(2, batch.as_ptr(), size_of::<INPUT>() as i32) == 1 {
+            SendInput(1, &batch[1], size_of::<INPUT>() as i32);
+        }
+    }
+}
+
+fn crossed_drag_threshold(
+    start: crate::window_ops::ScreenPoint,
+    point: crate::window_ops::ScreenPoint,
+) -> bool {
+    start.x.abs_diff(point.x) >= unsafe { GetSystemMetrics(SM_CXDRAG) }.max(1) as u32
+        || start.y.abs_diff(point.y) >= unsafe { GetSystemMetrics(SM_CYDRAG) }.max(1) as u32
+}
+unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code < 0 {
+        return unsafe { CallNextHookEx(std::ptr::null_mut(), code, w, l) };
+    }
+    let event = unsafe { &*(l as *const MSLLHOOKSTRUCT) };
+    if event.flags & LLMHF_INJECTED != 0 {
+        return unsafe { CallNextHookEx(std::ptr::null_mut(), code, w, l) };
+    }
+    let message = w as u32;
+    let point = crate::window_ops::ScreenPoint {
+        x: event.pt.x,
+        y: event.pt.y,
+    };
+    let mut menu_mask = 0;
+    let mut replay_click = None;
+    let consumed = STATE.with(|slot| {
+        let Ok(mut slot) = slot.try_borrow_mut() else {
+            return false;
+        };
+        let Some(s) = slot.as_mut() else { return false };
+        if s.capturing && s.capture_mode == CaptureMode::Key {
+            if message == WM_MBUTTONDOWN
+                && !CAPTURE_CANCELLED.load(Ordering::Relaxed)
+                && !CAPTURE_COMPLETE.load(Ordering::Relaxed)
+                && CAPTURE_SCAN.load(Ordering::Relaxed) == 0
+            {
+                CAPTURE_MODIFIERS.store(s.engine.recording_modifiers() as u64, Ordering::Relaxed);
+                CAPTURE_SCAN.store(0x302, Ordering::Relaxed);
+                CAPTURE_COMPLETE.store(true, Ordering::Release);
+                unsafe {
+                    PostThreadMessageW(GetCurrentThreadId(), FOREGROUND_MESSAGE, 0, 0);
+                }
+            }
+            return false;
+        }
+        if message == WM_MBUTTONDOWN
+            && FOREGROUND_READY.load(Ordering::Acquire)
+            && !s.capturing
+            && !s.session_suspended
+            && s.pending.is_none()
+            && let Some(matched) = s.engine.mouse_down_binding(0x302)
+            && s.engine.config.actions[matched.action].window_op
+                == Some(capselle_engine::WindowOp::ToggleTopmost)
+            && let Some(target) = s.foreground_target
+        {
+            menu_mask = s.use_window_prefix(matched.modifiers);
+            let _ = s.window_input.execute(
+                crate::window_ops::WindowAction::ToggleTopmost,
+                target,
+                s.window_input.generation(),
+            );
+            return false;
+        }
+        let (button, down, up) = match message {
+            WM_LBUTTONDOWN => (Some(0usize), true, false),
+            WM_LBUTTONUP => (Some(0usize), false, true),
+            WM_RBUTTONDOWN => (Some(1usize), true, false),
+            WM_RBUTTONUP => (Some(1usize), false, true),
+            WM_MOUSEMOVE => (None, false, false),
+            WM_MOUSEWHEEL => {
+                let raw_delta = ((event.mouseData >> 16) as u16 as i16) as i32;
+                if raw_delta == 0
+                    || !FOREGROUND_READY.load(Ordering::Acquire)
+                    || s.capturing
+                    || s.session_suspended
+                    || s.pending.is_some()
+                {
+                    return false;
+                }
+                let target = match s.foreground_target {
+                    Some(target) => target,
+                    None => return false,
+                };
+                let (scan, action) = if raw_delta > 0 {
+                    (0x306, crate::window_ops::WindowAction::OpacityUp)
+                } else {
+                    (0x307, crate::window_ops::WindowAction::OpacityDown)
+                };
+                let Some(matched) = s.engine.wheel_binding(scan) else {
+                    return false;
+                };
+                if s.engine.config.actions[matched.action].window_op
+                    != Some(if raw_delta > 0 {
+                        capselle_engine::WindowOp::OpacityUp
+                    } else {
+                        capselle_engine::WindowOp::OpacityDown
+                    })
+                {
+                    return false;
+                }
+                let generation = s.window_input.generation();
+                let slot_index = s
+                    .pending_wheels
+                    .iter()
+                    .position(|slot| {
+                        slot.is_some_and(|pending| {
+                            pending.target == target
+                                && pending.action == action
+                                && pending.generation == generation
+                        })
+                    })
+                    .or_else(|| s.pending_wheels.iter().position(Option::is_none));
+                let Some(slot_index) = slot_index else {
+                    return false;
+                };
+                let pending = s.pending_wheels[slot_index].get_or_insert(PendingWheel {
+                    target,
+                    action,
+                    generation,
+                    delta: 0,
+                });
+                let next_delta = pending.delta.saturating_add(raw_delta.unsigned_abs());
+                if next_delta > MAX_PENDING_WHEEL_DELTA {
+                    if pending.delta == 0 {
+                        s.pending_wheels[slot_index] = None;
+                    }
+                    return false;
+                }
+                pending.delta = next_delta;
+                menu_mask = s.use_window_prefix(matched.modifiers);
+                drain_pending_wheels(s);
+                return true;
+            }
+            _ => return false,
+        };
+        if message == WM_MOUSEMOVE {
+            if let Some(drag) = s.drag.as_mut() {
+                if let Some(start) = drag.pending_start {
+                    if !crossed_drag_threshold(start, point) {
+                        return false;
+                    }
+                    drag.pending_start = None;
+                }
+                s.drag_point = point;
+                let _ = s.window_input.update_drag(drag.id, point);
+            }
+            // Let Windows advance the cursor even when we own the button pair.
+            return false;
+        }
+        let Some(button) = button else { return false };
+        if down {
+            if !s.mouse_state.down(button) {
+                return s.mouse_state.owned(button);
+            }
+            let scan = if button == 0 { 0x300 } else { 0x301 };
+            if !FOREGROUND_READY.load(Ordering::Acquire)
+                || s.capturing
+                || s.session_suspended
+                || s.pending.is_some()
+            {
+                return false;
+            }
+            if let Some(matched) = s.engine.mouse_down_binding(scan) {
+                let action = s.engine.config.actions[matched.action].window_op;
+                if let Some(kind) = action {
+                    let drag_kind = if kind == capselle_engine::WindowOp::Move {
+                        crate::window_ops::DragKind::Move
+                    } else {
+                        crate::window_ops::DragKind::Resize
+                    };
+                    let generation = s.window_input.generation();
+                    if let Ok(id) = s.window_input.begin_drag(drag_kind, point, generation) {
+                        s.mouse_state.own(button);
+                        menu_mask = s.use_window_prefix(matched.modifiers);
+                        s.drag = Some(ActiveDrag {
+                            pending_start: Some(point),
+                            id,
+                            modifiers: matched.modifiers,
+                            caps_layer: matched.caps_layer,
+                        });
+                        s.drag_point = point;
+                        return true;
+                    }
+                }
+            }
+            false
+        } else if up {
+            let (owned, end) = s.mouse_state.up(button);
+            if end {
+                if let Some(drag) = s.drag.take() {
+                    if drag
+                        .pending_start
+                        .is_some_and(|start| !crossed_drag_threshold(start, point))
+                    {
+                        s.window_input.cancel_drag(drag.id);
+                        replay_click = Some(button);
+                    } else {
+                        let _ = s.window_input.end_drag(drag.id, point);
+                    }
+                }
+            } else if s.drag.is_some() && !s.mouse_state.any_down() {
+                cancel_drag(s);
+            }
+            owned
+        } else {
+            false
+        }
+    });
+    // SendInput may re-enter either low-level hook. Release the state borrow first.
+    mark_menu_modifier_used(menu_mask);
+    if let Some(button) = replay_click {
+        let flags = if button == 0 {
+            [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP]
+        } else {
+            [MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP]
+        };
+        let click = flags.map(|flags| INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dwFlags: flags,
+                    dwExtraInfo: crate::INJECTED_TAG,
+                    ..Default::default()
+                },
+            },
+        });
+        unsafe {
+            if SendInput(2, click.as_ptr(), size_of::<INPUT>() as i32) == 1 {
+                SendInput(1, &click[1], size_of::<INPUT>() as i32);
+            }
+        }
+    }
+    if consumed {
+        1
+    } else {
+        unsafe { CallNextHookEx(std::ptr::null_mut(), code, w, l) }
+    }
+}
 unsafe extern "system" fn keyboard_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code < 0 {
         return unsafe { CallNextHookEx(std::ptr::null_mut(), code, w, l) };
@@ -530,8 +1126,12 @@ unsafe extern "system" fn keyboard_proc(code: i32, w: WPARAM, l: LPARAM) -> LRES
         return unsafe { CallNextHookEx(std::ptr::null_mut(), code, w, l) };
     }
     let started = Instant::now();
+    let mut menu_mask = 0;
+    let mut win_replay = None;
     let consumed = STATE.with(|slot| {
-        let mut slot = slot.borrow_mut();
+        let Ok(mut slot) = slot.try_borrow_mut() else {
+            return false;
+        };
         let Some(s) = slot.as_mut() else { return false };
         let e = KeyEvent {
             scan: (k.scanCode as u16 & 255)
@@ -544,35 +1144,171 @@ unsafe extern "system" fn keyboard_proc(code: i32, w: WPARAM, l: LPARAM) -> LRES
             time_ms: unsafe { GetTickCount64() },
             own_injected: false,
         };
+        let is_win = matches!(e.scan, 0x15b | 0x15c);
+        let recording_win = s.capturing && s.capture_mode == CaptureMode::WindowPrefix && is_win;
+        let mut own_win = false;
+        if let Some(win) = s.deferred_win {
+            if win.scan == e.scan {
+                if e.down {
+                    return true;
+                }
+                own_win = true;
+                s.deferred_win = None;
+                if !win.used && !s.engine.paused && !s.session_suspended {
+                    win_replay = Some((win.scan, None));
+                }
+            }
+        } else if e.down
+            && is_win
+            && (recording_win
+                || (!s.capturing
+                    && FOREGROUND_READY.load(Ordering::Acquire)
+                    && s.engine.can_defer_win(e.scan)))
+        {
+            s.deferred_win = Some(DeferredWin {
+                scan: e.scan,
+                used: recording_win,
+            });
+            own_win = true;
+        }
+        let owned_caps_release =
+            s.window_prefix_capture.caps_owned && e.scan == s.engine.config.caps_scan && !e.down;
+        if owned_caps_release && !s.capturing {
+            s.window_prefix_capture.caps_owned = false;
+            s.window_prefix_capture.caps_held = false;
+            return true;
+        }
+        if e.down {
+            s.virtual_keys[e.scan as usize] = u8::try_from(k.vkCode).unwrap_or_default();
+        }
+        let caps = !s.capturing && e.scan == s.engine.config.caps_scan;
+        if caps
+            || ((s.capturing || s.engine.config.caps_modifiers != 0)
+                && capselle_model::modifier_for_scan(e.scan).is_none())
+        {
+            for scan in [29, 0x11d, 42, 54, 56, 0x138, 0x15b, 0x15c] {
+                if !s.deferred_win.is_some_and(|win| win.scan == scan) {
+                    s.engine.sync_modifier_state(scan, physical_key_down(scan));
+                }
+            }
+        }
+        let _check = if caps && e.down && !s.session_suspended {
+            s.engine.reconcile_caps_press(|scan| {
+                let vk = s.virtual_keys[scan as usize];
+                // Unknown keys cannot be confirmed released.
+                vk == 0 || vk == 0xff || unsafe { GetAsyncKeyState(vk.into()) } < 0
+            })
+        } else {
+            Default::default()
+        };
+        let foreground_ready = FOREGROUND_READY.load(Ordering::Acquire);
+        #[cfg(debug_assertions)]
+        let trace = crate::caps_trace::Record::begin(
+            &s.engine,
+            e,
+            k,
+            _check,
+            foreground_ready,
+            s.capturing,
+        );
         if s.capturing {
-            let mask = s.engine.modifiers();
-            let modifier = capselle_model::modifier_for_scan(e.scan).is_some();
+            if s.capture_mode == CaptureMode::WindowPrefix {
+                if CAPTURE_COMPLETE.load(Ordering::Acquire)
+                    || CAPTURE_CANCELLED.load(Ordering::Relaxed)
+                {
+                    if owned_caps_release {
+                        s.window_prefix_capture.caps_owned = false;
+                        s.window_prefix_capture.caps_held = false;
+                        return true;
+                    }
+                    let owned_release = s.engine.observe_passthrough(e.scan, e.down);
+                    #[cfg(debug_assertions)]
+                    if let Some(trace) = trace {
+                        trace.finish(&s.engine, None);
+                    }
+                    PHYSICAL_MODIFIERS
+                        .store(s.engine.delivered_modifiers() as u64, Ordering::Relaxed);
+                    return owned_release;
+                }
+                if !e.down && matches!(e.scan, 56 | 0x138) {
+                    menu_mask = s.window_prefix_capture.selected_modifiers;
+                }
+                match update_window_prefix_capture(
+                    &mut s.window_prefix_capture,
+                    e,
+                    s.engine.config.caps_scan,
+                ) {
+                    step => {
+                        let owned_release = if step.consume {
+                            false
+                        } else {
+                            s.engine.observe_passthrough(e.scan, e.down)
+                        };
+                        if let Some((modifiers, caps)) = step.complete {
+                            publish_window_prefix_capture(modifiers, caps);
+                        }
+                        if step.reject {
+                            CAPTURE_CANCELLED.store(true, Ordering::Relaxed);
+                            unsafe {
+                                PostThreadMessageW(GetCurrentThreadId(), FOREGROUND_MESSAGE, 0, 0);
+                            }
+                        }
+                        #[cfg(debug_assertions)]
+                        if let Some(trace) = trace {
+                            trace.finish(&s.engine, None);
+                        }
+                        PHYSICAL_MODIFIERS
+                            .store(s.engine.delivered_modifiers() as u64, Ordering::Relaxed);
+                        if own_win && e.down {
+                            s.engine.own_win(e.scan);
+                        }
+                        return own_win || step.consume || owned_release;
+                    }
+                }
+            }
+            let mut mask = s.engine.recording_modifiers();
+            let modifier = capselle_model::modifier_for_scan(e.scan);
+            if let Some((generic, side)) = modifier {
+                mask &= !side;
+                let sides = match generic {
+                    1 => 48,
+                    2 => 192,
+                    4 => 768,
+                    _ => 3072,
+                };
+                if mask & sides == 0 {
+                    mask &= !generic;
+                }
+            }
             if !CAPTURE_CANCELLED.load(Ordering::Relaxed)
+                && !CAPTURE_COMPLETE.load(Ordering::Relaxed)
                 && CAPTURE_SCAN.load(Ordering::Relaxed) == 0
-                && e.down
-                && (!modifier || s.allow_modifier_capture)
+                && ((modifier.is_none() && e.down)
+                    || (modifier.is_some() && !e.down && s.allow_modifier_capture))
             {
-                if e.scan == 1 {
+                if e.scan == 1 && mask == 0 {
                     CAPTURE_CANCELLED.store(true, Ordering::Relaxed);
                 } else {
                     CAPTURE_MODIFIERS.store(mask as u64, Ordering::Relaxed);
                     CAPTURE_SCAN.store(e.scan as u64, Ordering::Relaxed);
+                    CAPTURE_COMPLETE.store(true, Ordering::Release);
                 }
                 unsafe {
                     PostThreadMessageW(GetCurrentThreadId(), FOREGROUND_MESSAGE, 0, 0);
                 }
             }
-            s.engine.observe_passthrough(e.scan, e.down);
-            PHYSICAL_MODIFIERS.store(s.engine.delivered_modifiers() as u64, Ordering::Relaxed);
-            return false;
-        }
-        let foreground_ready = FOREGROUND_READY.load(Ordering::Acquire);
-        if e.scan == s.engine.config.caps_scan {
-            for scan in [29, 0x11d, 42, 54, 56, 0x138, 0x15b, 0x15c] {
-                s.engine.sync_modifier_state(scan, physical_key_down(scan));
+            let owned_release = s.engine.observe_passthrough(e.scan, e.down);
+            #[cfg(debug_assertions)]
+            if let Some(trace) = trace {
+                trace.finish(&s.engine, None);
             }
+            PHYSICAL_MODIFIERS.store(s.engine.delivered_modifiers() as u64, Ordering::Relaxed);
+            return owned_release;
         }
-        let mut d = if foreground_ready || e.scan == s.engine.config.caps_scan {
+        let mut d = if foreground_ready
+            || e.scan == s.engine.config.caps_scan
+            || s.engine.config.caps_modifiers != 0
+        {
             s.engine.handle(e)
         } else {
             capselle_engine::Decision {
@@ -580,6 +1316,40 @@ unsafe extern "system" fn keyboard_proc(code: i32, w: WPARAM, l: LPARAM) -> LRES
                 ..Default::default()
             }
         };
+        // Queue both downs in order. Sending Win alone and passing the original
+        // key can deliver the key first, since SendInput runs after the hook.
+        if e.down
+            && e.scan != 0
+            && !d.consume
+            && !s.engine.paused
+            && capselle_model::modifier_for_scan(e.scan).is_none()
+            && let Some(win) = s.deferred_win
+            && !win.used
+        {
+            s.deferred_win = None;
+            s.engine.pass_current(win.scan);
+            win_replay = Some((win.scan, Some(e.scan)));
+        }
+        if own_win {
+            d.consume = true;
+            if e.down {
+                s.engine.own_win(e.scan);
+            }
+        }
+        if let Some(drag) = s.drag {
+            if !s
+                .engine
+                .mouse_drag_prefix_held(drag.caps_layer, drag.modifiers)
+            {
+                if let Some(drag) = s.drag.take() {
+                    let _ = s.window_input.end_drag(drag.id, s.drag_point);
+                }
+                s.mouse_state.cancel();
+            }
+        }
+        if caps && e.down && s.mouse_state.any_down() {
+            s.engine.use_caps_for_mouse();
+        }
         PHYSICAL_MODIFIERS.store(s.engine.delivered_modifiers() as u64, Ordering::Relaxed);
         if let Some(scan) = d.replay_down {
             if send_batch(&[Output { scan, down: true }], 0).is_err() {
@@ -605,6 +1375,21 @@ unsafe extern "system" fn keyboard_proc(code: i32, w: WPARAM, l: LPARAM) -> LRES
                     s.engine.pause(true);
                     INPUT_FAILED.store(true, Ordering::Relaxed);
                 }
+            } else if s.engine.config.actions[a].window_op.is_some() {
+                let op = s.engine.config.actions[a].window_op.unwrap();
+                let submitted = s
+                    .foreground_target
+                    .and_then(|target| window_action(op).map(|window| (target, window)))
+                    .is_some_and(|(target, window)| {
+                        s.window_input
+                            .execute(window, target, s.window_input.generation())
+                            .is_ok()
+                    });
+                if !submitted {
+                    s.engine.pass_current(e.scan);
+                    d.consume = false;
+                    DROPPED.fetch_add(1, Ordering::Relaxed);
+                }
             } else if s
                 .work
                 .try_send(HookWork {
@@ -619,15 +1404,38 @@ unsafe extern "system" fn keyboard_proc(code: i32, w: WPARAM, l: LPARAM) -> LRES
                 DROPPED.fetch_add(1, Ordering::Relaxed);
             }
         }
+        if s.engine.paused {
+            cancel_drag(s);
+        }
         PAUSED.store(s.engine.paused, Ordering::Relaxed);
         if d.sequence_changed {
             unsafe {
                 PostThreadMessageW(GetCurrentThreadId(), FOREGROUND_MESSAGE, 0, 0);
             }
         }
+        #[cfg(debug_assertions)]
+        if let Some(trace) = trace {
+            trace.finish(&s.engine, Some(&d));
+        }
         apply_pending(s);
         d.consume
     });
+    mark_menu_modifier_used(menu_mask);
+    let mut consumed = consumed;
+    if let Some((scan, shortcut)) = win_replay {
+        let keys = [
+            Output { scan, down: true },
+            Output {
+                scan: shortcut.unwrap_or(scan),
+                down: shortcut.is_some(),
+            },
+        ];
+        if send_batch(&keys, 0).is_err() {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+        } else {
+            consumed = true;
+        }
+    }
     let elapsed = started.elapsed().as_nanos() as u64;
     let bin = (63 - elapsed.max(1).leading_zeros()) as usize;
     LATENCY_BINS[bin].fetch_add(1, Ordering::Relaxed);
