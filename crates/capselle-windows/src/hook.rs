@@ -59,7 +59,9 @@ pub enum HookControl {
         mask: u32,
         hwnd: isize,
         bypass: bool,
+        fullscreen: bool,
     },
+    DisableHotkeysFullscreen(bool),
     Pause(bool),
     SuspendSession,
     Capture {
@@ -139,6 +141,9 @@ struct HookState {
     session_suspended: bool,
     window_input: crate::window_ops::WindowInput,
     foreground_target: Option<crate::window_ops::TargetIdentity>,
+    foreground_bypass: bool,
+    foreground_fullscreen: bool,
+    disable_hotkeys_fullscreen: bool,
     drag: Option<ActiveDrag>,
     mouse_state: capselle_engine::mouse::MouseState,
     drag_point: crate::window_ops::ScreenPoint,
@@ -151,6 +156,13 @@ struct DeferredWin {
 }
 
 impl HookState {
+    fn refresh_bypass(&mut self) {
+        self.engine.set_bypass(
+            self.foreground_bypass
+                || (self.disable_hotkeys_fullscreen && self.foreground_fullscreen),
+        );
+    }
+
     fn finish_capture(&mut self) {
         if !CAPTURE_COMPLETE.load(Ordering::Acquire) {
             CAPTURE_CANCELLED.store(true, Ordering::Release);
@@ -425,6 +437,9 @@ impl HookSession {
                 session_suspended: false,
                 window_input,
                 foreground_target: None,
+                foreground_bypass: false,
+                foreground_fullscreen: false,
+                disable_hotkeys_fullscreen: false,
                 drag: None,
                 mouse_state: capselle_engine::mouse::MouseState::default(),
                 drag_point: crate::window_ops::ScreenPoint::default(),
@@ -522,7 +537,12 @@ impl HookSession {
                                 cancel_drag(s);
                                 s.pending = Some(c);
                             }
-                            HookControl::Foreground { mask, hwnd, bypass } => {
+                            HookControl::Foreground {
+                                mask,
+                                hwnd,
+                                bypass,
+                                fullscreen,
+                            } => {
                                 if hwnd != crate::foreground_window() {
                                     FOREGROUND_READY.store(false, Ordering::Release);
                                     cancel_drag(s);
@@ -544,8 +564,14 @@ impl HookSession {
                                         thread_id,
                                     });
                                 s.engine.set_app_mask(mask);
-                                s.engine.set_bypass(bypass);
+                                s.foreground_bypass = bypass;
+                                s.foreground_fullscreen = fullscreen;
+                                s.refresh_bypass();
                                 FOREGROUND_READY.store(true, Ordering::Release)
+                            }
+                            HookControl::DisableHotkeysFullscreen(disabled) => {
+                                s.disable_hotkeys_fullscreen = disabled;
+                                s.refresh_bypass();
                             }
                             HookControl::Pause(p) => {
                                 s.user_paused = p;
@@ -1117,12 +1143,18 @@ unsafe extern "system" fn mouse_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT
         unsafe { CallNextHookEx(std::ptr::null_mut(), code, w, l) }
     }
 }
+pub(super) fn is_unicode_packet(vk_code: u32) -> bool {
+    // Unicode SendInput events use VK_PACKET and carry a UTF-16 code unit in
+    // scanCode. That value is text data, not a physical keyboard scan code.
+    vk_code == 0xE7
+}
+
 unsafe extern "system" fn keyboard_proc(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     if code < 0 {
         return unsafe { CallNextHookEx(std::ptr::null_mut(), code, w, l) };
     }
     let k = unsafe { &*(l as *const KBDLLHOOKSTRUCT) };
-    if k.dwExtraInfo == crate::INJECTED_TAG {
+    if k.dwExtraInfo == crate::INJECTED_TAG || is_unicode_packet(k.vkCode) {
         return unsafe { CallNextHookEx(std::ptr::null_mut(), code, w, l) };
     }
     let started = Instant::now();

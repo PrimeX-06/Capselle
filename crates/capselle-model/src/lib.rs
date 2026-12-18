@@ -1,7 +1,7 @@
 //! Shared serializable configuration and action metadata.
 mod language;
 mod store;
-pub use language::Language;
+pub use language::{DE_KO_TRANSLATION_SOURCE_COUNT, Language};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -689,6 +689,7 @@ pub struct Settings {
     pub active_profile: String,
     pub start_hidden: bool,
     pub close_to_tray: bool,
+    pub disable_hotkeys_fullscreen: bool,
     pub swap_caps_escape: bool,
     pub suppress_modified_caps: bool,
     pub show_tray: bool,
@@ -707,6 +708,7 @@ impl Default for Settings {
             active_profile: "builtin.default".into(),
             start_hidden: false,
             close_to_tray: false,
+            disable_hotkeys_fullscreen: false,
             swap_caps_escape: false,
             suppress_modified_caps: false,
             show_tray: true,
@@ -725,7 +727,10 @@ impl Default for Settings {
 pub struct ActionInfo {
     pub id: String,
     pub name: String,
+    /// Stable category key used by filters.
     pub category: &'static str,
+    /// Localized category label for display.
+    pub category_name: &'static str,
     pub output: Vec<Chord>,
     pub repeat: u8,
     pub semantic: bool,
@@ -741,7 +746,7 @@ pub fn action_catalog() -> Vec<ActionInfo> {
     builtin_actions().to_vec()
 }
 
-/// Build the same actions for every language, varying only their display names.
+/// Build the same actions for every language, translating display names and category labels.
 pub fn localized_actions(language: Language) -> Vec<ActionInfo> {
     use Modifier::*;
     let language = language.resolved();
@@ -756,6 +761,7 @@ pub fn localized_actions(language: Language) -> Vec<ActionInfo> {
             id,
             name,
             category,
+            category_name: localized_category_name(language, category),
             output: if key.is_empty() {
                 vec![]
             } else {
@@ -822,6 +828,35 @@ pub fn localized_actions(language: Language) -> Vec<ActionInfo> {
                     }
                 };
                 format!("{verb} {n} {unit} {label}")
+            }
+            Language::De => {
+                let label = match direction {
+                    "up" => "nach oben",
+                    "down" => "nach unten",
+                    "left" => "nach links",
+                    _ => "nach rechts",
+                };
+                let unit = if n == 1 {
+                    unit
+                } else {
+                    match unit {
+                        "Zeile" => "Zeilen",
+                        "Wort" => "Wörter",
+                        other => other,
+                    }
+                };
+                let verb = if select { "auswählen" } else { "bewegen" };
+                format!("{n} {unit} {label} {verb}")
+            }
+            Language::Ko => {
+                let label = match direction {
+                    "up" => "위쪽으로",
+                    "down" => "아래쪽으로",
+                    "left" => "왼쪽으로",
+                    _ => "오른쪽으로",
+                };
+                let verb = if select { "선택" } else { "이동" };
+                format!("{label} {n}{unit} {verb}")
             }
             _ => format!("向{label}{verb} {n} {unit}"),
         };
@@ -913,9 +948,27 @@ pub fn localized_actions(language: Language) -> Vec<ActionInfo> {
             if select {
                 mods.push(Shift)
             }
+            let name = match language {
+                Language::De => {
+                    let verb = if select { "auswählen" } else { "bewegen" };
+                    if select {
+                        format!("Bis zum {label} auswählen")
+                    } else {
+                        format!("Zum {label} {verb}")
+                    }
+                }
+                Language::Ko => {
+                    if select {
+                        format!("{label}까지 선택")
+                    } else {
+                        format!("{label}으로 이동")
+                    }
+                }
+                _ => format!("{verb}{to}{label}"),
+            };
             add(
                 format!("{category}.{suffix}"),
-                format!("{verb}{to}{label}"),
+                name,
                 category,
                 key,
                 &mods,
@@ -930,6 +983,7 @@ pub fn localized_actions(language: Language) -> Vec<ActionInfo> {
                 id: id.into(),
                 name: name.into(),
                 category,
+                category_name: localized_category_name(language, category),
                 output: steps,
                 repeat: 1,
                 semantic,
@@ -1211,6 +1265,21 @@ pub fn localized_actions(language: Language) -> Vec<ActionInfo> {
         macro_add(id, name, "window", vec![], false);
     }
     out
+}
+
+fn localized_category_name(language: Language, category: &'static str) -> &'static str {
+    if !matches!(language, Language::De | Language::Ko) {
+        return category;
+    }
+    let source = match category {
+        "cursor" => "Cursor",
+        "selection" => "Text Selection",
+        "edit" => "Editing",
+        "window" => "Window",
+        "system" => "System",
+        _ => return category,
+    };
+    language.text(source, source, source, source)
 }
 
 pub fn preset(name: &str) -> Result<Profile> {

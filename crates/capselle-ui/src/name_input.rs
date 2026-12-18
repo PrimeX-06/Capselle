@@ -1,4 +1,4 @@
-use super::{Palette, with_alpha};
+use super::{Palette, rgba_from_rgb};
 use capselle_model::Language;
 use gpui::{
     Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
@@ -204,7 +204,7 @@ impl NameInput {
             let color = if selection.is_empty() {
                 rgb(p.accent_ink)
             } else {
-                rgba(with_alpha(p.accent, 0x46))
+                rgba(rgba_from_rgb(p.accent, 0x46))
             };
             window.paint_quad(fill(rect(selection, bounds.top()), color));
         }

@@ -48,11 +48,11 @@ Caps Lock and Escape swapping and modified Caps Lock suppression are available w
 
 ## Settings and privacy
 
-Capselle starts the keyboard mapper before opening Settings. The interface is available in English, Simplified Chinese, Traditional Chinese for Hong Kong and Taiwan, Japanese, Spanish, and French.
+Capselle starts the keyboard mapper before opening Settings. The interface is available in English, Simplified Chinese, Traditional Chinese for Hong Kong and Taiwan, Japanese, Spanish, French, German, and Korean.
 
 Keyboard input is processed locally. Capselle runs at your current Windows privilege level. **Administrator Agent** can enable mappings in applications running as administrator and requires Windows consent. Startup at login and **Close to tray** are off by default. Closing the window exits Capselle unless **Close to tray** is enabled. Choose **Exit** from the tray menu to stop mapping and quit.
 
-Capselle cannot remap input on secure desktop screens such as the Windows sign-in and UAC screens. Settings and custom profiles are stored under `%APPDATA%\Capselle`. Invalid settings or conflicting mappings leave the last valid mapping active.
+Capselle cannot remap input on secure desktop screens such as the Windows sign-in and UAC screens. **Disable shortcuts in full screen** is off by default; when enabled, Capselle passes keyboard input through while the foreground window covers its monitor. Settings and custom profiles are stored under `%APPDATA%\Capselle`. Invalid settings or conflicting mappings leave the last valid mapping active.
 
 ## Build from source
 

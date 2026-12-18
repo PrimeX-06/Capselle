@@ -163,6 +163,11 @@ fn run_agent() -> std::result::Result<(), String> {
         format!("{message} {e}")
     })?;
     *state.controller.lock().unwrap() = Some(hooks.controller.clone());
+    hooks
+        .controller
+        .send(HookControl::DisableHotkeysFullscreen(
+            settings.disable_hotkeys_fullscreen,
+        ))?;
     let server = PipeServer::bind().map_err(|e| {
         let message = language.text(
             "Could not initialize IPC.",
@@ -386,13 +391,19 @@ fn update_foreground(state: &AgentState, controller: &HookController, hwnd: isiz
     #[cfg(debug_assertions)]
     caps_trace::foreground(hwnd, &exe);
     let bypass = hwnd == 0 || is_settings_executable(&exe);
+    let fullscreen = hwnd != 0 && is_fullscreen_window(hwnd);
     let mask = if bypass {
         0
     } else {
         Engine::app_mask(&state.profile.read().unwrap(), &exe, &title)
     };
     if controller
-        .send(HookControl::Foreground { mask, hwnd, bypass })
+        .send(HookControl::Foreground {
+            mask,
+            hwnd,
+            bypass,
+            fullscreen,
+        })
         .is_err()
     {
         FOREGROUND_READY.store(false, Ordering::Release);
@@ -540,6 +551,16 @@ fn refresh_tick(
             *state.profile.write().unwrap() = profile;
         }
         set_agent_language(settings.language);
+        if applied.disable_hotkeys_fullscreen != settings.disable_hotkeys_fullscreen {
+            if let Some(controller) = state.controller.lock().unwrap().as_ref() {
+                if let Err(error) = controller.send(HookControl::DisableHotkeysFullscreen(
+                    settings.disable_hotkeys_fullscreen,
+                )) {
+                    *state.last_error.lock().unwrap() = Some(error);
+                    return false;
+                }
+            }
+        }
         state.tray_wanted.store(
             settings.show_tray || settings.close_to_tray,
             Ordering::Relaxed,

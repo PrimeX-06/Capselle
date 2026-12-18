@@ -1,6 +1,10 @@
 use capselle_model::Language;
 
 pub(super) fn text(language: Language, source: &'static str) -> &'static str {
+    let language = language.resolved();
+    if let Some(value) = german_korean(language, source) {
+        return value;
+    }
     if let Some(value) = translated(language, source) {
         return value;
     }
@@ -302,6 +306,7 @@ pub(super) fn text(language: Language, source: &'static str) -> &'static str {
         "语言" => ("Language", "语言", "語言", "語言"),
         "透明效果" => ("Transparency", "透明效果", "透明效果", "透明效果"),
         "背景材质" => ("Backdrop", "背景材质", "背景材質", "背景材質"),
+        "纯色" => ("Solid color", "纯色", "純色", "純色"),
         "开机自启" => ("Start with Windows", "开机自启", "開機時啟動", "開機時啟動"),
         "启动时隐藏窗口" => (
             "Start with window hidden",
@@ -315,11 +320,25 @@ pub(super) fn text(language: Language, source: &'static str) -> &'static str {
             "關閉時縮至通知區並保留對應",
             "關閉時縮至通知區並保留對應",
         ),
+        "开启后，关闭窗口时映射继续运行；从托盘可重新打开窗口或退出 Capselle。" => {
+            (
+                "With this on, mapping keeps running when the window closes. Use the tray to reopen Capselle or exit.",
+                "开启后，关闭窗口时映射继续运行；从托盘可重新打开窗口或退出 Capselle。",
+                "開啟後，關閉視窗時會繼續執行按鍵對應；可從通知區重新開啟視窗或結束 Capselle。",
+                "開啟後，關閉視窗時會繼續執行按鍵對應；可從通知區重新開啟視窗或結束 Capselle。",
+            )
+        }
         "显示托盘图标" => (
             "Show tray icon",
             "显示托盘图标",
             "顯示通知區圖示",
             "顯示通知區圖示",
+        ),
+        "全屏时停用快捷键" => (
+            "Disable shortcuts in full screen",
+            "全屏时停用快捷键",
+            "全螢幕時停用快速鍵",
+            "全螢幕時停用快捷鍵",
         ),
         "Caps 触发键" => ("Caps trigger", "Caps 触发键", "Caps 觸發鍵", "Caps 觸發鍵"),
         "切换 Caps 前缀" => (
@@ -358,6 +377,14 @@ pub(super) fn text(language: Language, source: &'static str) -> &'static str {
             "管理員模式",
             "系統管理員模式",
         ),
+        "此选项调整后台输入服务权限；Windows 可能会显示 UAC 授权，并在切换后重启服务。" => {
+            (
+                "Controls input service permissions. Windows may request UAC approval and restart the service when this changes.",
+                "此选项调整后台输入服务权限；Windows 可能会显示 UAC 授权，并在切换后重启服务。",
+                "此選項會調整背景輸入服務的權限；Windows 可能會要求 UAC 授權，並在切換後重新啟動服務。",
+                "此選項會調整背景輸入服務的權限；Windows 可能會要求 UAC 授權，並在切換後重新啟動服務。",
+            )
+        }
         "键位映射" => ("Keyboard Mapping", "键位映射", "按鍵對應", "按鍵對應"),
         "重启输入服务" => (
             "Restart Input Service",
@@ -454,6 +481,297 @@ pub(super) fn text(language: Language, source: &'static str) -> &'static str {
         _ => return source,
     };
     language.text(en, cn, hk, tw)
+}
+
+fn german_korean(language: Language, source: &'static str) -> Option<&'static str> {
+    if !matches!(language, Language::De | Language::Ko) {
+        return None;
+    }
+    let (de, ko) = match source {
+        "主页" => ("Startseite", "홈"),
+        "键位编辑" => ("Tastenbelegung", "키 편집기"),
+        "设置" => ("Einstellungen", "설정"),
+        "光标移动" => ("Cursor bewegen", "커서 이동"),
+        "文字选区" => ("Textauswahl", "텍스트 선택"),
+        "删除与编辑" => ("Löschen und Bearbeiten", "삭제 및 편집"),
+        "自定义映射" => ("Benutzerdefinierte Zuordnungen", "사용자 지정 매핑"),
+        "保存设置失败" => (
+            "Einstellungen konnten nicht gespeichert werden",
+            "설정을 저장하지 못했습니다",
+        ),
+        "方案存在冲突，请先修复标红的按键" => (
+            "Behebe zuerst die rot markierten Tastenkonflikte.",
+            "빨간색으로 표시된 키 충돌을 먼저 해결하세요.",
+        ),
+        "方案已保存" => ("Profil gespeichert", "프로필을 저장했습니다"),
+        "保存失败" => ("Speichern fehlgeschlagen", "저장하지 못했습니다"),
+        "磁盘上的方案已更改，请重新载入后再编辑" => (
+            "Dieses Profil wurde auf dem Datenträger geändert. Lade es vor der Bearbeitung neu.",
+            "디스크에서 프로필이 변경되었습니다. 다시 불러온 후 편집하세요.",
+        ),
+        "请先保存或放弃当前修改" => (
+            "Speichere oder verwerfe zuerst deine aktuellen Änderungen.",
+            "현재 변경 사항을 먼저 저장하거나 취소하세요.",
+        ),
+        "切换方案失败" => (
+            "Profil konnte nicht gewechselt werden",
+            "프로필을 전환하지 못했습니다",
+        ),
+        "请输入方案名称" => ("Gib einen Profilnamen ein", "프로필 이름을 입력하세요"),
+        "已有同名方案，请换一个名称" => (
+            "Ein Profil mit diesem Namen ist bereits vorhanden. Wähle einen anderen Namen.",
+            "같은 이름의 프로필이 있습니다. 다른 이름을 사용하세요.",
+        ),
+        "切换至预设失败" => (
+            "Wechsel zur Voreinstellung fehlgeschlagen",
+            "기본 프로필로 전환하지 못했습니다",
+        ),
+        "删除失败" => ("Löschen fehlgeschlagen", "삭제하지 못했습니다"),
+        "已删除自定义方案" => (
+            "Benutzerdefiniertes Profil gelöscht",
+            "사용자 지정 프로필을 삭제했습니다",
+        ),
+        "后台未连接" => ("Dienst nicht verbunden", "서비스에 연결되지 않았습니다"),
+        "正在恢复键位映射" => (
+            "Tastenzuordnung wird wiederhergestellt",
+            "키 매핑을 복구하고 있습니다",
+        ),
+        "键位映射恢复失败" => (
+            "Tastenzuordnung konnte nicht wiederhergestellt werden",
+            "키 매핑을 복구하지 못했습니다",
+        ),
+        "映射后台暂不可用，请恢复连接后再录制按键" => (
+            "Der Dienst ist nicht verfügbar. Stelle die Verbindung wieder her, bevor du eine Taste aufzeichnest.",
+            "매핑 서비스를 사용할 수 없습니다. 키를 기록하기 전에 다시 연결하세요.",
+        ),
+        "导入 Capselle 方案" => ("Capselle-Profil importieren", "Capselle 프로필 가져오기"),
+        "导入失败" => ("Import fehlgeschlagen", "가져오지 못했습니다"),
+        "导出失败" => ("Export fehlgeschlagen", "내보내지 못했습니다"),
+        "方案已导出" => ("Profil exportiert", "프로필을 내보냈습니다"),
+        "关闭窗口" => ("Fenster schließen", "창 닫기"),
+        "映射已暂停" => ("Tastenzuordnung pausiert", "키 매핑이 일시 중지되었습니다"),
+        "映射运行中" => ("Tastenzuordnung aktiv", "키 매핑이 실행 중입니다"),
+        "键位映射已暂停" => (
+            "Tastenzuordnung ist pausiert",
+            "키 매핑이 일시 중지되었습니다",
+        ),
+        "无法连接键位映射服务" => (
+            "Verbindung zum Tastenzuordnungsdienst fehlgeschlagen",
+            "키 매핑 서비스에 연결하지 못했습니다",
+        ),
+        "恢复映射" => ("Zuordnung fortsetzen", "매핑 다시 시작"),
+        "重新连接" => ("Erneut verbinden", "다시 연결"),
+        "当前方案" => ("Aktuelles Profil", "현재 프로필"),
+        "编辑键位" => ("Tasten bearbeiten", "키 편집"),
+        "移动光标" => ("Cursor bewegen", "커서 이동"),
+        "选择文字" => ("Text auswählen", "텍스트 선택"),
+        "行首" => ("Zeilenanfang", "줄 시작"),
+        "行尾" => ("Zeilenende", "줄 끝"),
+        "选择当前行" => ("Aktuelle Zeile auswählen", "현재 줄 선택"),
+        "换行" => ("Neue Zeile", "줄 바꿈"),
+        "在下方插入新行" => ("Neue Zeile darunter einfügen", "아래에 새 줄 삽입"),
+        "未设置" => ("Nicht zugewiesen", "할당되지 않음"),
+        "常用操作" => ("Häufige Aktionen", "자주 사용하는 작업"),
+        "方案列表" => ("Profile", "프로필 목록"),
+        "窗口操作" => ("Fensteraktionen", "창 작업"),
+        "键位方案" => ("Tastenprofil", "키 프로필"),
+        "新增映射" => ("Zuordnung hinzufügen", "매핑 추가"),
+        "撤销" => ("Rückgängig", "실행 취소"),
+        "重做" => ("Wiederholen", "다시 실행"),
+        "导入" => ("Importieren", "가져오기"),
+        "导出" => ("Exportieren", "내보내기"),
+        "重命名" => ("Umbenennen", "이름 바꾸기"),
+        "切回预设" => ("Zur Voreinstellung wechseln", "기본 프로필로 전환"),
+        "删除方案" => ("Profil löschen", "프로필 삭제"),
+        "将另存为自定义方案" => (
+            "Wird als benutzerdefiniertes Profil gespeichert",
+            "사용자 지정 프로필로 저장됩니다",
+        ),
+        "键位修改尚未保存" => (
+            "Tastenänderungen sind noch nicht gespeichert",
+            "키 변경 사항이 저장되지 않았습니다",
+        ),
+        "放弃修改" => ("Änderungen verwerfen", "변경 사항 취소"),
+        "保存" => ("Speichern", "저장"),
+        "重命名方案" => ("Profil umbenennen", "프로필 이름 바꾸기"),
+        "删除后将切回内置预设。" => (
+            "Nach dem Löschen wird das integrierte Profil wiederhergestellt.",
+            "삭제하면 기본 제공 프로필로 전환됩니다.",
+        ),
+        "保存键位修改？" => ("Tastenänderungen speichern?", "키 변경 사항을 저장할까요?"),
+        "关闭前可以保存修改，也可以放弃本次编辑。" => (
+            "Speichere deine Änderungen vor dem Schließen oder verwirf diese Bearbeitung.",
+            "닫기 전에 변경 사항을 저장하거나 이번 편집을 취소할 수 있습니다.",
+        ),
+        "取消" => ("Abbrechen", "취소"),
+        "确认删除" => ("Löschen bestätigen", "삭제 확인"),
+        "放弃并关闭" => ("Verwerfen und schließen", "취소하고 닫기"),
+        "保存并关闭" => ("Speichern und schließen", "저장하고 닫기"),
+        "还没有自定义映射。新增一条后，分别录制 Caps 触发键和输出组合键。" => {
+            (
+                "Noch keine benutzerdefinierten Zuordnungen. Füge eine hinzu und zeichne dann den Caps-Auslöser sowie die auszugebende Tastenkombination auf.",
+                "사용자 지정 매핑이 없습니다. 매핑을 추가한 다음 Caps 트리거와 출력 키 조합을 각각 기록하세요.",
+            )
+        }
+        "触发键与现有绑定冲突" => (
+            "Auslöser steht in Konflikt mit einer vorhandenen Belegung",
+            "트리거가 기존 바인딩과 충돌합니다",
+        ),
+        "触发键与序列前缀冲突" => (
+            "Auslöser steht in Konflikt mit einem Sequenzpräfix",
+            "트리거가 시퀀스 접두 키와 충돌합니다",
+        ),
+        "Windows 保留组合键" => (
+            "Von Windows reservierte Tastenkombination",
+            "Windows 예약 키 조합",
+        ),
+        "输出" => ("Ausgabe", "출력"),
+        "鼠标左键" => ("Linke Maustaste", "마우스 왼쪽 버튼"),
+        "调整窗口不透明度" => ("Fensterdeckkraft anpassen", "창 불투명도 조정"),
+        "滚轮上下" => ("Mausrad", "마우스 휠"),
+        "滚轮向下" => ("Mausrad nach unten", "휠 아래로"),
+        "鼠标右键" => ("Rechte Maustaste", "마우스 오른쪽 버튼"),
+        "鼠标中键" => ("Mittlere Maustaste", "마우스 가운데 버튼"),
+        "录制映射输出组合键" => (
+            "Auszugebende Tastenkombination aufzeichnen",
+            "매핑 출력 키 조합 기록",
+        ),
+        "录制 Caps 触发组合键" => (
+            "Caps-Auslöserkombination aufzeichnen",
+            "Caps 트리거 키 조합 기록",
+        ),
+        "按下组合键 · Esc 取消" => (
+            "Tastenkombination drücken · Esc zum Abbrechen",
+            "키 조합을 누르세요 · Esc를 눌러 취소",
+        ),
+        "录入前缀" => ("Präfix aufzeichnen", "접두 키 기록"),
+        "录入前缀中 · 松开修饰键提交" => (
+            "Präfix wird aufgezeichnet · zum Übernehmen Modifikatortasten loslassen",
+            "접두 키 기록 중 · 적용하려면 보조 키를 놓으세요",
+        ),
+        "停用 / 无前缀" => ("Deaktivieren / kein Präfix", "사용 안 함 / 접두 키 없음"),
+        "停用窗口操作前缀" => (
+            "Fensteraktionspräfix deaktivieren",
+            "창 작업 접두 키 사용 안 함",
+        ),
+        "窗口前缀只接受 Ctrl、Shift、Alt、Win 和 Caps" => (
+            "Fensterpräfixe unterstützen nur Ctrl, Shift, Alt, Win und Caps.",
+            "창 접두 키에는 Ctrl, Shift, Alt, Win, Caps만 사용할 수 있습니다.",
+        ),
+        "删除自定义映射" => (
+            "Benutzerdefinierte Zuordnung löschen",
+            "사용자 지정 매핑 삭제",
+        ),
+        "设置已更改" => ("Einstellungen geändert", "설정이 변경되었습니다"),
+        "跟随系统" => ("Systemstandard", "시스템 설정 따르기"),
+        "亮色" => ("Hell", "밝게"),
+        "暗色" => ("Dunkel", "어둡게"),
+        "主题" => ("Design", "테마"),
+        "语言" => ("Sprache", "언어"),
+        "透明效果" => ("Transparenzeffekt", "투명 효과"),
+        "背景材质" => ("Hintergrundmaterial", "배경 재질"),
+        "纯色" => ("Einfarbig", "단색"),
+        "开机自启" => ("Mit Windows starten", "Windows 시작 시 실행"),
+        "启动时隐藏窗口" => ("Fenster beim Start ausblenden", "시작할 때 창 숨기기"),
+        "关闭时隐藏到托盘" => (
+            "Beim Schließen im Infobereich minimieren",
+            "닫을 때 알림 영역으로 최소화",
+        ),
+        "开启后，关闭窗口时映射继续运行；从托盘可重新打开窗口或退出 Capselle。" => {
+            (
+                "Wenn diese Option aktiviert ist, läuft die Tastenzuordnung beim Schließen des Fensters weiter. Öffne Capselle über den Infobereich erneut oder beende es dort.",
+                "이 옵션을 켜면 창을 닫아도 키 매핑이 계속 실행됩니다. 알림 영역에서 창을 다시 열거나 Capselle을 종료할 수 있습니다.",
+            )
+        }
+        "显示托盘图标" => ("Symbol im Infobereich anzeigen", "알림 영역 아이콘 표시"),
+        "全屏时停用快捷键" => (
+            "Tastenkürzel im Vollbild deaktivieren",
+            "전체 화면에서 단축키 비활성화",
+        ),
+        "Caps 触发键" => ("Caps-Auslöser", "Caps 트리거 키"),
+        "切换 Caps 前缀" => ("Caps-Präfix umschalten", "Caps 접두 키 전환"),
+        "触发键无效或与现有键位冲突，请在键位编辑中修复后保存。" => (
+            "Der Auslöser ist ungültig oder steht in Konflikt mit einer vorhandenen Belegung. Behebe das Problem im Tasteneditor und speichere erneut.",
+            "트리거가 유효하지 않거나 기존 키 설정과 충돌합니다. 키 편집기에서 수정한 후 저장하세요.",
+        ),
+        "Caps 触发键占用此键或修饰键" => (
+            "Der Caps-Auslöser belegt diese Taste oder Modifikatortaste",
+            "Caps 트리거가 이 키 또는 보조 키를 사용합니다",
+        ),
+        "交换 CapsLock 和 Esc" => ("Caps Lock und Esc tauschen", "Caps Lock과 Esc 바꾸기"),
+        "屏蔽修饰键+CapsLock" => (
+            "Modifikatortaste + Caps Lock unterdrücken",
+            "보조 키 + Caps Lock 차단",
+        ),
+        "管理员模式" => ("Administratormodus", "관리자 모드"),
+        "此选项调整后台输入服务权限；Windows 可能会显示 UAC 授权，并在切换后重启服务。" => {
+            (
+                "Diese Option ändert die Berechtigungen des Eingabedienstes. Windows kann eine UAC-Bestätigung anfordern und den Dienst nach der Änderung neu starten.",
+                "이 옵션은 입력 서비스 권한을 변경합니다. Windows에서 UAC 승인을 요청할 수 있으며, 설정을 바꾸면 서비스가 다시 시작됩니다.",
+            )
+        }
+        "键位映射" => ("Tastenzuordnung", "키 매핑"),
+        "重启输入服务" => ("Eingabedienst neu starten", "입력 서비스 다시 시작"),
+        "正在重启输入服务" => (
+            "Eingabedienst wird neu gestartet …",
+            "입력 서비스를 다시 시작하는 중…",
+        ),
+        "输入服务已重启，键位映射已恢复" => (
+            "Eingabedienst neu gestartet. Tastenzuordnung ist wieder aktiv.",
+            "입력 서비스를 다시 시작했고 키 매핑을 복구했습니다.",
+        ),
+        "输入服务未确认恢复，请退出并重新打开 Capselle" => (
+            "Der Eingabedienst hat die Wiederherstellung nicht bestätigt. Beende Capselle und starte es erneut.",
+            "입력 서비스에서 복구가 확인되지 않았습니다. Capselle을 종료한 후 다시 실행하세요.",
+        ),
+        "重启输入服务失败" => (
+            "Eingabedienst konnte nicht neu gestartet werden",
+            "입력 서비스를 다시 시작하지 못했습니다",
+        ),
+        "外观" => ("Darstellung", "모양"),
+        "输入" => ("Eingabe", "입력"),
+        "启动与托盘" => ("Start und Infobereich", "시작 및 알림 영역"),
+        "后台服务" => ("Hintergrunddienst", "백그라운드 서비스"),
+        "显示当前系统语言" => ("Aktuelle Systemsprache verwenden", "현재 시스템 언어 사용"),
+        "Capselle 后台未返回有效状态" => (
+            "Der Capselle-Dienst hat keinen gültigen Status zurückgegeben",
+            "Capselle 서비스가 유효한 상태를 반환하지 않았습니다",
+        ),
+        "仅接受当前版本的自定义方案" => (
+            "Nur benutzerdefinierte Profile dieser Version werden unterstützt",
+            "현재 버전의 사용자 지정 프로필만 사용할 수 있습니다",
+        ),
+        "录制中，按 Esc 取消" => (
+            "Aufzeichnung läuft · Esc zum Abbrechen",
+            "기록 중 · Esc를 눌러 취소",
+        ),
+        "默认" => ("Standard", "기본값"),
+        "Vim" => ("Vim", "Vim"),
+        "caps_lock" => ("Feststelltaste", "Caps Lock"),
+        "left Ctrl" => ("Linke Ctrl-Taste", "왼쪽 Ctrl"),
+        "right Ctrl" => ("Rechte Ctrl-Taste", "오른쪽 Ctrl"),
+        "left Shift" => ("Linke Umschalttaste", "왼쪽 Shift"),
+        "right Shift" => ("Rechte Umschalttaste", "오른쪽 Shift"),
+        "left Win" => ("Linke Windows-Taste", "왼쪽 Win"),
+        "right Win" => ("Rechte Windows-Taste", "오른쪽 Win"),
+        "按住" => ("Gedrückt halten", "길게 누르기"),
+        "映射" => ("Zuordnung", "매핑"),
+        "修改" => ("Ändern", "변경"),
+        "清除快捷键" => ("Tastenkürzel löschen für", "바로 가기 키 지우기:"),
+        "冲突于" => ("Konflikt mit:", "충돌 항목:"),
+        "序列前缀冲突于" => (
+            "Sequenzpräfix in Konflikt mit:",
+            "시퀀스 접두 키 충돌 항목:",
+        ),
+        "删除「{}」？" => ("„{}“ löschen?", "‘{}’을(를) 삭제할까요?"),
+        "方案名称" => ("Profilname", "프로필 이름"),
+        _ => return None,
+    };
+    match language {
+        Language::De => Some(de),
+        Language::Ko => Some(ko),
+        _ => None,
+    }
 }
 
 fn translated(language: Language, source: &'static str) -> Option<&'static str> {
@@ -555,6 +873,9 @@ fn translated(language: Language, source: &'static str) -> Option<&'static str> 
         (Language::Ja, "背景材质") => "背景の素材",
         (Language::Es, "背景材质") => "Material de fondo",
         (Language::Fr, "背景材质") => "Matériau d’arrière-plan",
+        (Language::Ja, "纯色") => "単色",
+        (Language::Es, "纯色") => "Color sólido",
+        (Language::Fr, "纯色") => "Uni",
         (Language::Ja, "开机自启") => "Windows起動時に開始",
         (Language::Es, "开机自启") => "Iniciar con Windows",
         (Language::Fr, "开机自启") => "Démarrer avec Windows",
@@ -563,9 +884,21 @@ fn translated(language: Language, source: &'static str) -> Option<&'static str> 
         (Language::Fr, "关闭时隐藏到托盘") => {
             "Réduire dans la zone de notification à la fermeture"
         }
+        (Language::Ja, "开启后，关闭窗口时映射继续运行；从托盘可重新打开窗口或退出 Capselle。") => {
+            "有効にすると、ウィンドウを閉じてもマッピングを続行します。通知領域から再度開くか、Capselleを終了できます。"
+        }
+        (Language::Es, "开启后，关闭窗口时映射继续运行；从托盘可重新打开窗口或退出 Capselle。") => {
+            "Al activarlo, el mapeo sigue activo al cerrar la ventana. Puedes abrir Capselle de nuevo o salir desde la bandeja."
+        }
+        (Language::Fr, "开启后，关闭窗口时映射继续运行；从托盘可重新打开窗口或退出 Capselle。") => {
+            "Activée, cette option maintient le mappage à la fermeture. Rouvrez Capselle ou quittez-le depuis la zone de notification."
+        }
         (Language::Ja, "显示托盘图标") => "通知領域アイコンを表示",
         (Language::Es, "显示托盘图标") => "Mostrar icono en la bandeja",
         (Language::Fr, "显示托盘图标") => "Afficher l’icône dans la zone de notification",
+        (Language::Ja, "全屏时停用快捷键") => "全画面表示中はショートカットを無効にする",
+        (Language::Es, "全屏时停用快捷键") => "Desactivar atajos en pantalla completa",
+        (Language::Fr, "全屏时停用快捷键") => "Désactiver les raccourcis en plein écran",
         (Language::Ja, "默认") => "標準",
         (Language::Es, "默认") => "Predeterminado",
         (Language::Fr, "默认") => "Par défaut",
@@ -908,6 +1241,24 @@ fn extra_translated(language: Language, source: &'static str) -> Option<&'static
         (Language::Ja, "管理员模式") => "管理者モード",
         (Language::Es, "管理员模式") => "Modo administrador",
         (Language::Fr, "管理员模式") => "Mode administrateur",
+        (
+            Language::Ja,
+            "此选项调整后台输入服务权限；Windows 可能会显示 UAC 授权，并在切换后重启服务。",
+        ) => {
+            "入力サービスの権限を設定します。WindowsがUACの許可を求め、切り替え後にサービスを再起動する場合があります。"
+        }
+        (
+            Language::Es,
+            "此选项调整后台输入服务权限；Windows 可能会显示 UAC 授权，并在切换后重启服务。",
+        ) => {
+            "Configura los permisos del servicio de entrada. Windows puede solicitar autorización UAC y reiniciar el servicio al cambiar esta opción."
+        }
+        (
+            Language::Fr,
+            "此选项调整后台输入服务权限；Windows 可能会显示 UAC 授权，并在切换后重启服务。",
+        ) => {
+            "Définit les autorisations du service de saisie. Windows peut demander une autorisation UAC et redémarrer le service après modification."
+        }
         (Language::Ja, "键位映射") => "キーマッピング",
         (Language::Es, "键位映射") => "Asignaciones del teclado",
         (Language::Fr, "键位映射") => "Raccourcis clavier",
@@ -1021,6 +1372,9 @@ fn extra_translated(language: Language, source: &'static str) -> Option<&'static
 
 pub(super) fn diagnostic(language: Language, source: &str) -> String {
     let language = language.resolved();
+    if matches!(language, Language::De | Language::Ko) {
+        return diagnostic_de_ko(language, source);
+    }
     let translation = match source {
         "Unsupported configuration schema" => Some((
             "サポートされていない設定スキーマです",
@@ -1254,6 +1608,177 @@ pub(super) fn diagnostic(language: Language, source: &str) -> String {
         Language::Fr => fr.to_owned(),
         _ => source.to_owned(),
     }
+}
+
+fn diagnostic_de_ko(language: Language, source: &str) -> String {
+    let fixed = match source {
+        "Unsupported configuration schema" => (
+            "Nicht unterstütztes Konfigurationsschema",
+            "지원하지 않는 설정 스키마입니다",
+        ),
+        "Invalid Caps physical key or timeout" => (
+            "Ungültige physische Caps-Taste oder Zeitüberschreitung",
+            "Caps 물리 키 또는 시간 제한이 잘못되었습니다",
+        ),
+        "Caps trigger requires one physical key and optional non-duplicate modifiers" => (
+            "Der Caps-Auslöser benötigt eine physische Taste und optionale, eindeutige Modifikatortasten",
+            "Caps 트리거에는 물리 키 하나와 중복되지 않는 선택적 보조 키가 필요합니다",
+        ),
+        "The trigger shortcut is reserved; short taps run Caps tap, not the original shortcut" => (
+            "Die Tastenkombination ist für Caps reserviert. Ein kurzes Tippen führt die Caps-Tippaktion aus.",
+            "이 바로 가기는 Caps 전용입니다. 짧게 누르면 원래 바로 가기 대신 Caps 탭 동작을 실행합니다",
+        ),
+        "At most 32 layers are supported" => (
+            "Es werden höchstens 32 Ebenen unterstützt",
+            "레이어는 최대 32개까지 지원됩니다",
+        ),
+        "Duplicate layer id" => ("Doppelte Ebenen-ID", "레이어 ID가 중복되었습니다"),
+        "Duplicate binding id in layer" => (
+            "Doppelte Zuordnungs-ID in der Ebene",
+            "레이어에서 매핑 ID가 중복되었습니다",
+        ),
+        "An auto_app layer needs an application condition" => (
+            "Für eine auto_app-Ebene ist eine Anwendungsbedingung erforderlich",
+            "auto_app 레이어에는 앱 조건이 필요합니다",
+        ),
+        "Trigger length must be between 1 and 8" => (
+            "Der Auslöser muss 1 bis 8 Tasten enthalten",
+            "트리거 길이는 1~8개 키여야 합니다",
+        ),
+        "Mouse triggers are reserved for single-button window actions" => (
+            "Mausauslöser sind einzelnen Fensteraktionen vorbehalten",
+            "마우스 트리거는 단일 버튼 창 동작 전용입니다",
+        ),
+        "Too many modifiers" => ("Zu viele Modifikatortasten", "보조 키가 너무 많습니다"),
+        "Known Windows shortcut; system interception may take priority" => (
+            "Bekannte Windows-Tastenkombination; Windows kann Vorrang haben",
+            "Windows 예약 바로 가기입니다. 시스템이 먼저 처리할 수 있습니다",
+        ),
+        "Caps trigger cannot also be a key inside its own layer" => (
+            "Die Caps-Auslösertaste kann nicht zugleich in ihrer Ebene verwendet werden",
+            "Caps 트리거 키는 해당 레이어 안에서 다시 사용할 수 없습니다",
+        ),
+        "Two bindings match the same trigger" => (
+            "Mehrere Zuordnungen verwenden denselben Auslöser",
+            "여러 매핑이 같은 트리거와 일치합니다",
+        ),
+        "A sequence endpoint is also a prefix" => (
+            "Das Ende einer Sequenz ist zugleich Präfix einer anderen",
+            "시퀀스 끝 키가 다른 시퀀스의 접두 키이기도 합니다",
+        ),
+        "At most 2048 bindings are supported" => (
+            "Es werden höchstens 2048 Zuordnungen unterstützt",
+            "매핑은 최대 2048개까지 지원됩니다",
+        ),
+        "Equal-priority application layers can overlap" => (
+            "Anwendungsebenen gleicher Priorität können sich überschneiden",
+            "우선순위가 같은 앱 레이어가 겹칠 수 있습니다",
+        ),
+        "Action nesting exceeds 8" => (
+            "Aktionen dürfen höchstens 8 Ebenen tief verschachtelt sein",
+            "동작 중첩은 8단계를 초과할 수 없습니다",
+        ),
+        "Move and resize require a direct Caps + left/right mouse button; this binding is unsupported and will be skipped" => {
+            (
+                "Verschieben und Größenänderung benötigen Caps direkt mit der linken oder rechten Maustaste. Diese Zuordnung wird übersprungen.",
+                "이동과 크기 조정은 Caps와 마우스 왼쪽/오른쪽 버튼을 직접 조합해야 합니다. 이 매핑은 건너뜁니다",
+            )
+        }
+        "Window opacity requires wheel_up or wheel_down with Caps or at least one Ctrl/Shift/Alt/Win modifier; empty and unsupported prefixes are skipped" => {
+            (
+                "Für die Fensterdeckkraft muss das Mausrad mit Caps oder mindestens einer Modifikatortaste kombiniert werden.",
+                "창 투명도 조절은 Caps 또는 Ctrl/Shift/Alt/Win 보조 키와 휠을 함께 사용해야 합니다",
+            )
+        }
+        "Window move uses the left button and resize uses the right button; enable Caps or choose at least one modifier. Empty or unsupported bindings are skipped" => {
+            (
+                "Zum Verschieben wird die linke, zum Ändern der Größe die rechte Maustaste verwendet. Aktiviere Caps oder wähle mindestens eine Modifikatortaste.",
+                "창 이동에는 왼쪽 버튼, 크기 조정에는 오른쪽 버튼을 사용합니다. Caps 또는 보조 키를 하나 이상 지정하세요",
+            )
+        }
+        "Window actions require one direct Caps trigger; move and resize use a mouse button" => (
+            "Fensteraktionen benötigen einen direkten Auslöser auf der Caps-Ebene. Verschieben und Größenänderung verwenden Maustasten.",
+            "창 동작은 Caps 레이어의 직접 트리거가 필요합니다. 이동과 크기 조정에는 마우스 버튼을 사용합니다",
+        ),
+        "Only direct Caps + left/right mouse move/resize bindings are supported" => (
+            "Nur direkte Caps-Zuordnungen mit linker/rechter Maustaste zum Verschieben oder Ändern der Größe werden unterstützt",
+            "Caps와 왼쪽/오른쪽 마우스 버튼을 직접 조합한 이동/크기 조정만 지원됩니다",
+        ),
+        "Invalid send_keys size or repetition" => (
+            "Ungültige Größe oder Wiederholungszahl für send_keys",
+            "send_keys 크기 또는 반복 횟수가 잘못되었습니다",
+        ),
+        "Action sequence must contain 1–16 actions" => (
+            "Eine Aktionsfolge muss 1 bis 16 Aktionen enthalten",
+            "동작 시퀀스에는 1~16개 동작이 필요합니다",
+        ),
+        "Shell action requires explicit authorization in its profile" => (
+            "Die Shell-Aktion muss im Profil ausdrücklich erlaubt sein",
+            "프로필에서 Shell 동작을 명시적으로 허용해야 합니다",
+        ),
+        "Invalid program action" => ("Ungültige Programmaktion", "프로그램 동작이 잘못되었습니다"),
+        "Invalid open target" => ("Ungültiges Öffnungsziel", "열기 대상이 잘못되었습니다"),
+        _ => return diagnostic_de_ko_dynamic(language, source),
+    };
+    match language {
+        Language::De => fixed.0.to_owned(),
+        Language::Ko => fixed.1.to_owned(),
+        _ => source.to_owned(),
+    }
+}
+
+fn diagnostic_de_ko_dynamic(language: Language, source: &str) -> String {
+    let (prefix, dynamic) = if let Some(value) = source.strip_prefix("Unknown physical key ") {
+        ("physical", value)
+    } else if let Some(value) = source.strip_prefix("Unknown output key ") {
+        ("output", value)
+    } else if let Some(value) = source.strip_prefix("Unknown action ") {
+        ("action", value)
+    } else if let Some(value) = source.strip_prefix("Unknown layer ") {
+        ("layer", value)
+    } else if let Some(value) = source.strip_prefix("Manual layer ") {
+        let Some(value) = value.strip_suffix(" has no entry action") else {
+            return source.to_owned();
+        };
+        return match language {
+            Language::De => format!("Der manuellen Ebene {value} fehlt eine Eintrittsaktion"),
+            Language::Ko => format!("수동 레이어 {value}에 진입 동작이 없습니다"),
+            _ => source.to_owned(),
+        };
+    } else if let Some(value) = source.strip_prefix("Duplicate binding id in layer ") {
+        return match language {
+            Language::De => format!("Doppelte Zuordnungs-ID in Ebene {value}"),
+            Language::Ko => format!("레이어에서 매핑 ID가 중복되었습니다: {value}"),
+            _ => source.to_owned(),
+        };
+    } else if let Some(value) = source.strip_prefix("Layer ") {
+        if let Some((layer, blocked)) = value.split_once(" can block lower layer ") {
+            return match language {
+                Language::De => {
+                    format!("Ebene {layer} kann die darunterliegende Ebene {blocked} blockieren")
+                }
+                Language::Ko => {
+                    format!("레이어 {layer}가 하위 레이어 {blocked}를 차단할 수 있습니다")
+                }
+                _ => source.to_owned(),
+            };
+        }
+        return source.to_owned();
+    } else {
+        return source.to_owned();
+    };
+    let label = match (language, prefix) {
+        (Language::De, "physical") => "Unbekannte physische Taste",
+        (Language::Ko, "physical") => "알 수 없는 물리 키",
+        (Language::De, "output") => "Unbekannte Ausgabetaste",
+        (Language::Ko, "output") => "알 수 없는 출력 키",
+        (Language::De, "action") => "Unbekannte Aktion",
+        (Language::Ko, "action") => "알 수 없는 동작",
+        (Language::De, "layer") => "Unbekannte Ebene",
+        (Language::Ko, "layer") => "알 수 없는 레이어",
+        _ => return source.to_owned(),
+    };
+    format!("{label}: {dynamic}")
 }
 
 #[cfg(test)]

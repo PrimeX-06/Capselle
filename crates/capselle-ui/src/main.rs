@@ -20,7 +20,7 @@ use gpui_platform::application;
 use name_input::NameInput;
 use std::{path::PathBuf, time::Duration};
 
-const LANGUAGES: [Language; 7] = [
+const LANGUAGES: [Language; 9] = [
     Language::En,
     Language::ZhCn,
     Language::ZhHk,
@@ -28,6 +28,8 @@ const LANGUAGES: [Language; 7] = [
     Language::Ja,
     Language::Es,
     Language::Fr,
+    Language::De,
+    Language::Ko,
 ];
 
 fn language_label(language: Language, system: Language) -> &'static str {
@@ -36,6 +38,8 @@ fn language_label(language: Language, system: Language) -> &'static str {
             Language::Ja => "日本語（システム）",
             Language::Es => "Español (sistema)",
             Language::Fr => "Français (système)",
+            Language::De => "Deutsch (System)",
+            Language::Ko => "한국어 (시스템)",
             _ => language.text(
                 "English (System)",
                 "简体中文（系统）",
@@ -48,6 +52,8 @@ fn language_label(language: Language, system: Language) -> &'static str {
             Language::Ja => "日本語",
             Language::Es => "Español",
             Language::Fr => "Français",
+            Language::De => "Deutsch",
+            Language::Ko => "한국어",
             _ => language.text(
                 "English",
                 "简体中文",
@@ -180,6 +186,7 @@ struct Palette {
     accent_text: u32,
     accent_ink: u32,
     accent_soft: u32,
+    caps_signal_ink: u32,
     hover: u32,
     danger: u32,
     success: u32,
@@ -212,46 +219,48 @@ impl Palette {
             value << shift
         };
         let accent_ink = ink(16) | ink(8) | ink(0);
-        let accent_soft = with_alpha(accent, if dark { 0x2C } else { 0x19 });
+        let accent_soft = rgba_from_rgb(accent, if dark { 0x2C } else { 0x19 });
         if dark {
             Self {
-                window: 0x1C1C20FF,
-                sidebar: 0x1C1C20B8,
-                surface: 0x262629FF,
-                keycap_face: 0x30323AFF,
-                keycap_edge: 0x191A1FFF,
+                window: 0x201F1DFF,
+                sidebar: 0x201F1DD8,
+                surface: 0x2A2927FF,
+                keycap_face: 0x383633,
+                keycap_edge: 0x1A1918,
                 surface_alt: 0xFFFFFF12,
-                border: 0xFFFFFF14,
-                text: 0xF0F0F3,
-                muted: 0xB5B8C7,
+                border: 0xFFFFFF1A,
+                text: 0xF4F1EC,
+                muted: 0xC5BFB6,
                 accent,
                 accent_text,
                 accent_ink,
                 accent_soft,
-                hover: 0xFFFFFF0B,
+                caps_signal_ink: 0xE8C15B,
+                hover: 0xFFFFFF10,
                 danger: 0xFF929B,
                 success: 0x79C9AE,
-                switch_off: 0x565969FF,
+                switch_off: 0x4B4A47FF,
             }
         } else {
             Self {
-                window: 0xF6F6F8FF,
-                sidebar: 0xF6F6F8BB,
+                window: 0xF5F5F8FF,
+                sidebar: 0xF5F5F8C8,
                 surface: 0xFFFFFFFF,
-                keycap_face: 0xF4F6FAFF,
-                keycap_edge: 0xE0E5EDFF,
-                surface_alt: 0x27314209,
-                border: 0x00000014,
-                text: 0x242428,
-                muted: 0x585E70,
+                keycap_face: 0xF3F2F9,
+                keycap_edge: 0xD8D9E5,
+                surface_alt: 0x2424330A,
+                border: 0x2424331A,
+                text: 0x242433,
+                muted: 0x55576B,
                 accent,
                 accent_text,
                 accent_ink,
                 accent_soft,
-                hover: 0x17244908,
+                caps_signal_ink: 0x906400,
+                hover: 0x2424330C,
                 danger: 0xB3263A,
                 success: 0x137357,
-                switch_off: 0xB9BDCEFF,
+                switch_off: 0xAAACB8FF,
             }
         }
     }
@@ -797,7 +806,7 @@ impl CapselleUi {
         let mut candidate = self.displayed_profile().clone();
         self.cancel_recording();
         let action = Action::SendKeys {
-            chords: vec![Chord::new("x", &[])],
+            chords: vec![],
             repeat: 1,
         };
         let id = candidate.allocate_binding_id("caps", &action);
@@ -806,9 +815,9 @@ impl CapselleUi {
         };
         layer.bindings.push(Binding {
             id,
-            trigger: vec![Chord::new("z", &[])],
+            trigger: vec![],
             action,
-            enabled: true,
+            enabled: false,
         });
         self.stage(candidate);
         cx.notify();
@@ -1017,13 +1026,21 @@ impl CapselleUi {
                     } else {
                         chords[0] = Chord::new(key, &modifiers);
                     }
+                    binding.enabled = !binding.trigger.is_empty() && !chords.is_empty();
                 }
             }
             self.stage(candidate);
         } else {
             match replace_recorded_chord(self.displayed_profile(), id, Chord::new(key, &modifiers))
             {
-                Ok(candidate) => self.stage(candidate),
+                Ok(mut candidate) => {
+                    if let Some(binding) = candidate.binding_mut(id)
+                        && let Action::SendKeys { chords, .. } = &binding.action
+                    {
+                        binding.enabled = !binding.trigger.is_empty() && !chords.is_empty();
+                    }
+                    self.stage(candidate)
+                }
                 Err(error) => self.notice = error,
             }
         }
@@ -1285,7 +1302,7 @@ impl CapselleUi {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(9.))
+            .rounded(px(4.))
             .border_1()
             .border_color(rgba(p.border))
             .text_sm()
@@ -1294,10 +1311,24 @@ impl CapselleUi {
             .text_color(rgb(foreground))
             .cursor_pointer()
             .hover(move |s| match tone {
-                ButtonTone::Primary | ButtonTone::Selected => s.border_color(rgb(p.accent)),
+                ButtonTone::Primary => s
+                    .bg(blend(
+                        rgba_from_rgb(p.accent, 255),
+                        rgba_from_rgb(p.accent_ink, 255),
+                        0.12,
+                    ))
+                    .border_color(rgb(p.accent)),
+                ButtonTone::Selected => s.bg(rgba(p.accent_soft)).border_color(rgb(p.accent)),
                 _ => s.bg(rgba(p.hover)),
             })
-            .active(move |s| s.border_color(rgb(p.accent_ink)))
+            .active(move |s| match tone {
+                ButtonTone::Primary => s.bg(blend(
+                    rgba_from_rgb(p.accent, 255),
+                    rgba_from_rgb(p.accent_ink, 255),
+                    0.2,
+                )),
+                _ => s.bg(rgba(p.accent_soft)).border_color(rgb(p.accent_ink)),
+            })
             .focus_visible(move |s| s.border_color(rgb(p.accent)))
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.focus.focus(window, cx);
@@ -1315,14 +1346,17 @@ impl CapselleUi {
             .child(label)
     }
 
-    fn switch_row(
+    fn switch_row<F>(
         &self,
         id: &'static str,
         label: &'static str,
         on: bool,
-        action: impl Fn(&mut Self, &mut Context<Self>) + Copy + 'static,
+        action: F,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<F>
+    where
+        F: Fn(&mut Self, &mut Context<Self>) + Copy + 'static,
+    {
         let p = self.palette();
         div()
             .id(id)
@@ -1336,8 +1370,8 @@ impl CapselleUi {
             .focusable()
             .tab_stop(self.confirmation.is_none())
             .w_full()
-            .min_h(px(58.))
-            .py_3()
+            .min_h(px(52.))
+            .py_2()
             .px_4()
             .flex()
             .items_center()
@@ -1363,7 +1397,7 @@ impl CapselleUi {
                     .id(format!("{id}-track"))
                     .relative()
                     .w(px(40.))
-                    .h(px(24.))
+                    .h(px(20.))
                     .flex_shrink_0()
                     .rounded_full()
                     .child(
@@ -1371,17 +1405,17 @@ impl CapselleUi {
                             .id(format!("{id}-thumb"))
                             .absolute()
                             .top(px(3.))
-                            .size(px(18.))
+                            .size(px(14.))
                             .rounded_full()
                             .bg(rgb(0xFFFFFF))
                             .with_spring(
-                                "thumb-position",
-                                self.spring().to(px(if on { 19. } else { 3. })),
+                                format!("{id}-thumb-position"),
+                                self.spring().to(px(if on { 23. } else { 3. })),
                                 |s, x| s.left(x),
                             ),
                     )
                     .with_spring(
-                        "track-color",
+                        format!("{id}-track-color"),
                         self.spring().to(if on { 1.0f32 } else { 0.0f32 }),
                         move |s, t| s.bg(blend(p.switch_off, (p.accent << 8) | 0xFF, t)),
                     ),
@@ -1393,16 +1427,11 @@ impl CapselleUi {
         id: &'static str,
         choices: &'static [(&'static str, &'static str)],
         value: &str,
-        width: f32,
         enabled: bool,
         action: fn(&mut Self, &str, &mut Context<Self>),
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let p = self.palette();
-        let index = choices
-            .iter()
-            .position(|(key, _)| *key == value)
-            .unwrap_or(0);
         let mut group = div()
             .id(id)
             .relative()
@@ -1410,27 +1439,10 @@ impl CapselleUi {
             .flex_shrink_0()
             .p(px(3.))
             .h(px(34.))
-            .rounded(px(10.))
-            .bg(rgba(p.surface_alt))
-            .child(
-                div()
-                    .absolute()
-                    .top(px(3.))
-                    .h(px(28.))
-                    .w(px(width))
-                    .rounded(px(8.))
-                    .bg(rgba(p.surface))
-                    .border_1()
-                    .border_color(rgba(p.border))
-                    .with_spring(
-                        "segment-slider",
-                        self.spring()
-                            .with_epsilon(0.15)
-                            .to(px(3. + index as f32 * width)),
-                        |s, x| s.left(x),
-                    ),
-            );
-        for &(key, label) in choices {
+            .rounded(px(6.))
+            .bg(rgba(p.surface_alt));
+        for (index, &(key, label)) in choices.iter().enumerate() {
+            let selected = key == value;
             group = group.child(
                 div()
                     .id(format!("{id}-{key}"))
@@ -1438,18 +1450,36 @@ impl CapselleUi {
                     .aria_label(tr(self.language, label))
                     .aria_selected(key == value)
                     .tab_stop(enabled && self.confirmation.is_none())
-                    .w(px(width))
                     .h(px(28.))
+                    .px_3()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(8.))
+                    .when(index == 0, |style| style.rounded_l(px(4.)))
+                    .when(index + 1 == choices.len(), |style| style.rounded_r(px(4.)))
                     .text_xs()
-                    .text_color(rgb(if key == value { p.text } else { p.muted }))
+                    .font_weight(if selected {
+                        gpui::FontWeight::SEMIBOLD
+                    } else {
+                        gpui::FontWeight::NORMAL
+                    })
+                    .text_color(rgb(if selected { p.accent_text } else { p.muted }))
+                    .bg(if selected {
+                        rgb(p.accent)
+                    } else {
+                        rgba(p.surface)
+                    })
+                    .hover(move |style| {
+                        if selected {
+                            style
+                        } else {
+                            style.bg(rgba(p.hover)).text_color(rgb(p.text))
+                        }
+                    })
                     .when(enabled, |s| {
                         s.focusable()
                             .cursor_pointer()
-                            .hover(move |s| s.text_color(rgb(p.accent_ink)))
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 action(view, key, cx);
                                 cx.notify();
@@ -1462,6 +1492,19 @@ impl CapselleUi {
                                 }
                             }))
                     })
+                    .with_spring(
+                        format!("{id}-{key}-selection"),
+                        self.spring().to(if selected { 1. } else { 0. }),
+                        move |style, progress| {
+                            style
+                                .bg(blend(p.surface, rgba_from_rgb(p.accent, 255), progress))
+                                .text_color(blend(
+                                    rgba_from_rgb(p.muted, 255),
+                                    rgba_from_rgb(p.accent_text, 255),
+                                    progress,
+                                ))
+                        },
+                    )
                     .child(tr(self.language, label)),
             );
         }
@@ -1492,7 +1535,7 @@ impl CapselleUi {
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .rounded(px(8.))
+                        .rounded(px(4.))
                         .text_sm()
                         .bg(rgba(if self.language_menu == Some(index) {
                             p.accent_soft
@@ -1547,7 +1590,7 @@ impl CapselleUi {
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
-                                .rounded(px(9.))
+                                .rounded(px(4.))
                                 .border_1()
                                 .border_color(rgba(p.border))
                                 .bg(rgba(p.surface_alt))
@@ -1586,7 +1629,17 @@ impl CapselleUi {
                                     .absolute()
                                     .top(px(40.))
                                     .w_full()
-                                    .child(menu),
+                                    .child(menu)
+                                    .with_animation(
+                                        "language-options-enter",
+                                        Animation::new(Duration::from_millis(150))
+                                            .with_easing(pane_ease),
+                                        |style, progress| {
+                                            style
+                                                .top(px(40. + 5. * (1. - progress)))
+                                                .opacity(progress)
+                                        },
+                                    ),
                             )
                         })
                         .with_spring(
@@ -1611,7 +1664,7 @@ impl CapselleUi {
             .aria_label(self.tr("关闭窗口"))
             .focusable()
             .tab_stop(self.confirmation.is_none())
-            .w(px(44.))
+            .w(px(36.))
             .h(px(36.))
             .flex()
             .items_center()
@@ -1651,7 +1704,7 @@ impl CapselleUi {
                     .left_0()
                     .right_0()
                     .h(px(40.))
-                    .rounded(px(12.))
+                    .rounded(px(4.))
                     .bg(rgba(p.accent_soft))
                     .child(
                         div()
@@ -1687,7 +1740,7 @@ impl CapselleUi {
                     .items_center()
                     .gap_3()
                     .px_3()
-                    .rounded_lg()
+                    .rounded(px(4.))
                     .cursor_pointer()
                     .text_sm()
                     .text_color(rgb(if selected { p.accent_ink } else { p.muted }))
@@ -1762,6 +1815,8 @@ impl CapselleUi {
             .gap_2()
             .px_3()
             .py_2()
+            .rounded(px(4.))
+            .bg(rgba(p.surface_alt))
             .child(div().size(px(8.)).rounded_full().bg(rgb(color)))
             .child(
                 div()
@@ -1771,7 +1826,7 @@ impl CapselleUi {
             )
     }
 
-    fn home(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn home(&self, wide: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
         let profile = &self.profile;
         let mut overview = div().flex().flex_col().gap_5();
@@ -1853,7 +1908,7 @@ impl CapselleUi {
                 |view, _, cx| view.navigate(Page::Keys, cx),
                 cx,
             ));
-        let mut pads = div().flex().gap_4();
+        let mut pads = div().flex().gap_4().when(!wide, |style| style.flex_col());
         let caps_key = chord_label(&profile.caps.trigger(), self.language);
         for (group, title) in [
             ("cursor", self.tr("移动光标")),
@@ -1902,17 +1957,38 @@ impl CapselleUi {
     fn profile_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
         let menu_height = (self.profiles.len() as f32 * 38. + 8.).min(274.);
+        let highlighted_profile = self
+            .profile_menu_index
+            .min(self.profiles.len().saturating_sub(1));
         let mut menu = div()
             .id("profile-options")
             .role(Role::ListBox)
             .aria_label(self.tr("方案列表"))
+            .relative()
             .p_1()
             .flex()
-            .flex_col();
+            .flex_col()
+            .child(
+                div()
+                    .id("profile-keyboard-highlight")
+                    .absolute()
+                    .left(px(4.))
+                    .right(px(4.))
+                    .top(px(4.))
+                    .h(px(38.))
+                    .rounded_md()
+                    .bg(rgba(p.accent_soft))
+                    .with_spring(
+                        "profile-keyboard-highlight-position",
+                        self.spring()
+                            .with_epsilon(0.15)
+                            .to(px(highlighted_profile as f32 * 38.)),
+                        |style, offset| style.top(px(4.) + offset),
+                    ),
+            );
         for (index, profile) in self.profiles.iter().enumerate() {
             let id = profile.id.clone();
             let chosen = self.profile.id == id;
-            let highlighted = index == self.profile_menu_index;
             menu = menu.child(
                 div()
                     .id(format!("profile-option-{index}"))
@@ -1928,7 +2004,7 @@ impl CapselleUi {
                     .justify_between()
                     .gap_3()
                     .text_sm()
-                    .bg(rgba(if highlighted { p.accent_soft } else { 0 }))
+                    .bg(rgba(0))
                     .cursor_pointer()
                     .hover(move |s| s.bg(rgba(p.hover)))
                     .on_click(cx.listener(move |view, _, _, cx| {
@@ -1941,11 +2017,20 @@ impl CapselleUi {
                         &self.profiles,
                         self.language,
                     )))
-                    .child(div().text_color(rgb(p.accent_ink)).child(if chosen {
-                        "✓"
-                    } else {
-                        ""
-                    })),
+                    .child(
+                        div()
+                            .text_color(rgb(p.accent_ink))
+                            .with_spring(
+                                format!("profile-selection-check-{}", profile.id),
+                                self.spring()
+                                    .with_epsilon(0.15)
+                                    .to(if chosen { 1. } else { 0. }),
+                                |style, opacity| {
+                                    style.opacity(opacity).left(px(4. * (1. - opacity)))
+                                },
+                            )
+                            .child(if chosen { "✓" } else { "" }),
+                    ),
             );
         }
         div()
@@ -1983,7 +2068,7 @@ impl CapselleUi {
                                 .tab_stop(self.confirmation.is_none())
                                 .h(px(38.))
                                 .px_3()
-                                .rounded_lg()
+                                .rounded(px(4.))
                                 .border_1()
                                 .border_color(rgba(p.border))
                                 .bg(rgba(p.surface))
@@ -2031,11 +2116,7 @@ impl CapselleUi {
                                 .w_full()
                                 .overflow_hidden()
                                 .rounded_lg()
-                                .bg(if self.dark_theme() {
-                                    rgb(0x272A35)
-                                } else {
-                                    rgb(0xFAFBFF)
-                                })
+                                .bg(rgba(p.surface))
                                 .when(self.profile_menu, |s| {
                                     s.border_1().border_color(rgba(p.border))
                                 })
@@ -2246,6 +2327,16 @@ impl CapselleUi {
 
     fn confirm(&self, kind: Confirmation, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
+        let animation_key = match &kind {
+            Confirmation::Rename(_) => "rename",
+            Confirmation::Delete => "delete",
+            Confirmation::Close => "close",
+        };
+        let backdrop = if self.dark_theme() {
+            0x00000066
+        } else {
+            0x16182538
+        };
         let (title, body): (String, gpui::AnyElement) = match &kind {
             Confirmation::Rename(input) => (
                 self.tr("重命名方案").into(),
@@ -2355,11 +2446,12 @@ impl CapselleUi {
             .flex()
             .items_center()
             .justify_center()
-            .bg(rgba(if self.dark_theme() {
-                0x00000066
-            } else {
-                0x16182538
-            }))
+            .bg(rgba(backdrop))
+            .with_animation(
+                format!("confirmation-backdrop-{animation_key}"),
+                Animation::new(Duration::from_millis(160)).with_easing(pane_ease),
+                move |style, progress| style.bg(blend(0, backdrop, progress)),
+            )
             .child(
                 surface(p)
                     .id("dialog")
@@ -2379,7 +2471,12 @@ impl CapselleUi {
                             .child(title),
                     )
                     .child(body)
-                    .child(actions),
+                    .child(actions)
+                    .with_animation(
+                        format!("confirmation-dialog-{animation_key}"),
+                        Animation::new(Duration::from_millis(190)).with_easing(pane_ease),
+                        |style, progress| style.top(px(7. * (1. - progress))).opacity(progress),
+                    ),
             )
     }
 
@@ -2418,11 +2515,24 @@ impl CapselleUi {
                     .map(|chord| chord_label(chord, self.language))
                     .collect::<Vec<_>>()
                     .join(" → ");
+                let trigger = if trigger.is_empty() {
+                    self.tr("未设置").to_string()
+                } else {
+                    trigger
+                };
                 let output = match &binding.action {
-                    Action::SendKeys { chords, .. } => chords
-                        .first()
-                        .map(|chord| chord_label(chord, self.language))
-                        .unwrap_or_else(|| self.tr("未设置").into()),
+                    Action::SendKeys { chords, .. } => {
+                        let sequence = chords
+                            .iter()
+                            .map(|chord| chord_label(chord, self.language))
+                            .collect::<Vec<_>>()
+                            .join(" → ");
+                        if sequence.is_empty() {
+                            self.tr("未设置").into()
+                        } else {
+                            sequence
+                        }
+                    }
                     _ => unreachable!(),
                 };
                 let trigger_id = binding.id.clone();
@@ -2462,6 +2572,8 @@ impl CapselleUi {
                     (self.tr("输出"), output, output_recording, output_id),
                 ] {
                     let target_id = target.clone();
+                    let recording_animation_id = format!("recording-feedback-{target_id}");
+                    let recording_label_id = format!("recording-label-{target_id}-{recording}");
                     row = row.child(
                         div()
                             .flex()
@@ -2480,12 +2592,12 @@ impl CapselleUi {
                                     .focusable()
                                     .tab_stop(self.confirmation.is_none())
                                     .min_w(px(112.))
-                                    .h(px(30.))
+                                    .h(px(32.))
                                     .px_3()
-                                    .rounded_md()
+                                    .rounded(px(4.))
                                     .border_1()
                                     .border_color(rgba(if recording {
-                                        with_alpha(p.accent, 255)
+                                        rgba_from_rgb(p.accent, 255)
                                     } else {
                                         p.border
                                     }))
@@ -2500,6 +2612,15 @@ impl CapselleUi {
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
+                                    .hover(move |style| {
+                                        if recording {
+                                            style
+                                        } else {
+                                            style.border_color(rgb(p.accent)).bg(rgba(p.hover))
+                                        }
+                                    })
+                                    .active(move |style| style.bg(rgba(p.accent_soft)))
+                                    .focus_visible(move |style| style.border_color(rgb(p.accent)))
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         if recording {
                                             view.cancel_recording();
@@ -2508,19 +2629,57 @@ impl CapselleUi {
                                             view.start_recording(target_id.clone(), cx);
                                         }
                                     }))
-                                    .child(if recording {
-                                        self.tr("按下组合键 · Esc 取消").into()
-                                    } else {
-                                        value
-                                    }),
+                                    .child(
+                                        div()
+                                            .with_animation(
+                                                recording_label_id,
+                                                Animation::new(Duration::from_millis(150))
+                                                    .with_easing(pane_ease),
+                                                |style, progress| {
+                                                    style
+                                                        .top(px(3. * (1. - progress)))
+                                                        .opacity(progress)
+                                                },
+                                            )
+                                            .child(if recording {
+                                                self.tr("按下组合键 · Esc 取消").into()
+                                            } else {
+                                                value
+                                            }),
+                                    )
+                                    .with_spring(
+                                        recording_animation_id,
+                                        self.spring().with_epsilon(0.15).to(if recording {
+                                            1.
+                                        } else {
+                                            0.
+                                        }),
+                                        move |style, progress| {
+                                            style
+                                                .border_color(blend(
+                                                    p.border,
+                                                    rgba_from_rgb(p.accent, 255),
+                                                    progress,
+                                                ))
+                                                .bg(blend(p.surface_alt, p.accent_soft, progress))
+                                                .text_color(blend(
+                                                    rgba_from_rgb(p.text, 255),
+                                                    rgba_from_rgb(p.accent_ink, 255),
+                                                    progress,
+                                                ))
+                                        },
+                                    ),
                             ),
                     );
                 }
+                let keyboard_id = id.clone();
                 row = row.child(
                     div()
                         .id(format!("remove-map-{}", binding.id))
                         .role(Role::Button)
-                        .aria_label(self.tr("删除自定义映射"))
+                        .aria_label(format!("{} {}", self.tr("删除自定义映射"), index + 1))
+                        .focusable()
+                        .tab_stop(self.confirmation.is_none())
                         .size(px(24.))
                         .rounded_full()
                         .text_color(rgb(p.muted))
@@ -2529,9 +2688,19 @@ impl CapselleUi {
                         .justify_center()
                         .cursor_pointer()
                         .hover(move |s| s.bg(rgba(p.hover)))
+                        .focus_visible(move |s| {
+                            s.bg(rgba(p.accent_soft)).text_color(rgb(p.accent_ink))
+                        })
                         .on_click(
                             cx.listener(move |view, _, _, cx| view.remove_custom_mapping(&id, cx)),
                         )
+                        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                view.focus.focus(window, cx);
+                                view.remove_custom_mapping(&keyboard_id, cx);
+                                cx.stop_propagation();
+                            }
+                        }))
                         .child(icon("\u{EA39}", 15.)),
                 );
                 if !diagnostics.is_empty() {
@@ -2797,7 +2966,6 @@ impl CapselleUi {
             "theme",
             &[("system", "跟随系统"), ("light", "亮色"), ("dark", "暗色")],
             &self.settings.theme,
-            76.,
             true,
             |view, value, _| {
                 view.settings.theme = value.into();
@@ -2806,17 +2974,16 @@ impl CapselleUi {
             },
             cx,
         );
-        let transparent = self.settings.material != "solid";
         let material = self.segmented(
             "material",
             &[
                 ("acrylic", "Acrylic"),
                 ("mica", "Mica"),
                 ("mica_alt", "Mica Alt"),
+                ("solid", "纯色"),
             ],
             &self.settings.material,
-            76.,
-            transparent,
+            true,
             |view, value, _| {
                 view.settings.material = value.into();
                 view.material = material_from_setting(value);
@@ -2830,37 +2997,7 @@ impl CapselleUi {
             .child(line(p))
             .child(control_row(self.tr("语言"), language, p, false))
             .child(line(p))
-            .child(self.switch_row(
-                "transparency",
-                self.tr("透明效果"),
-                transparent,
-                |view, _| {
-                    view.settings.material = if view.settings.material == "solid" {
-                        "acrylic"
-                    } else {
-                        "solid"
-                    }
-                    .into();
-                    view.material = material_from_setting(&view.settings.material);
-                    view.save_settings();
-                },
-                cx,
-            ))
-            .child(
-                div()
-                    .id("material-reveal")
-                    .overflow_hidden()
-                    .child(control_row(self.tr("背景材质"), material, p, true))
-                    .with_spring(
-                        "material-expansion",
-                        self.spring().with_epsilon(0.15).to(if transparent {
-                            58.0f32
-                        } else {
-                            0.0f32
-                        }),
-                        |s, h| s.h(px(h.max(0.))).opacity((h / 58.).clamp(0., 1.)),
-                    ),
-            );
+            .child(control_row(self.tr("背景材质"), material, p, true));
         let startup = surface(p)
             .child(self.switch_row(
                 "autostart",
@@ -2900,6 +3037,16 @@ impl CapselleUi {
                 },
                 cx,
             ))
+            .child(
+                div()
+                    .px_4()
+                    .pb_3()
+                    .text_size(px(12.))
+                    .text_color(rgb(p.muted))
+                    .child(self.tr(
+                        "开启后，关闭窗口时映射继续运行；从托盘可重新打开窗口或退出 Capselle。",
+                    )),
+            )
             .child(line(p))
             .child(self.switch_row(
                 "tray",
@@ -2914,6 +3061,18 @@ impl CapselleUi {
                     view.update_agent(Request::SetTray {
                         visible: view.settings.show_tray || view.settings.close_to_tray,
                     });
+                },
+                cx,
+            ))
+            .child(line(p))
+            .child(self.switch_row(
+                "disable-hotkeys-fullscreen",
+                self.tr("全屏时停用快捷键"),
+                self.settings.disable_hotkeys_fullscreen,
+                |view, _| {
+                    view.settings.disable_hotkeys_fullscreen =
+                        !view.settings.disable_hotkeys_fullscreen;
+                    view.save_settings();
                 },
                 cx,
             ));
@@ -2984,7 +3143,14 @@ impl CapselleUi {
                 view.save_settings();
             },
             cx,
-        ));
+        )).child(
+            div()
+                .px_4()
+                .pb_3()
+                .text_size(px(12.))
+                .text_color(rgb(p.muted))
+                .child(self.tr("此选项调整后台输入服务权限；Windows 可能会显示 UAC 授权，并在切换后重启服务。")),
+        );
         let service = service.child(line(p)).child(control_row(
             self.tr("键位映射"),
             self.button(
@@ -3123,7 +3289,7 @@ fn logo_image() -> std::sync::Arc<gpui::Image> {
 
 fn surface(p: Palette) -> gpui::Div {
     div()
-        .rounded(px(12.))
+        .rounded(px(8.))
         .overflow_hidden()
         .border_1()
         .border_color(rgba(p.border))
@@ -3146,8 +3312,8 @@ fn control_row(
     border: bool,
 ) -> impl IntoElement {
     div()
-        .min_h(px(58.))
-        .py_3()
+        .min_h(px(52.))
+        .py_2()
         .px_4()
         .flex()
         .items_center()
@@ -3196,11 +3362,13 @@ fn modifier_hint(label: &str, key: String, p: Palette) -> impl IntoElement {
                 .justify_center()
                 .rounded(px(6.))
                 .border_1()
-                .border_color(rgba(p.border))
+                .border_color(rgb(p.caps_signal_ink))
                 .bg(rgb(p.keycap_face))
                 .text_size(px(12.))
                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(rgb(p.text))
+                .text_color(rgb(p.caps_signal_ink))
+                .gap_1()
+                .child(div().size(px(5.)).rounded_full().bg(rgb(p.caps_signal_ink)))
                 .child(key),
         )
 }
@@ -3233,8 +3401,11 @@ fn blend(a: u32, b: u32, progress: f32) -> gpui::Rgba {
         a: a.a + (b.a - a.a) * t,
     }
 }
-fn with_alpha(color: u32, alpha: u32) -> u32 {
+fn rgba_from_rgb(color: u32, alpha: u32) -> u32 {
     ((color & 0x00FF_FFFF) << 8) | (alpha & 0xFF)
+}
+fn rgba_with_alpha(color: u32, alpha: u32) -> u32 {
+    (color & 0xFFFF_FF00) | (alpha & 0xFF)
 }
 fn key_display(key: &str, language: Language) -> String {
     match key {
@@ -3442,7 +3613,8 @@ impl Render for CapselleUi {
                 Language::En => "Segoe UI Variable Text",
                 Language::ZhHk | Language::ZhTw => "Microsoft JhengHei UI",
                 Language::Ja => "Yu Gothic UI",
-                Language::Es | Language::Fr => "Segoe UI",
+                Language::Es | Language::Fr | Language::De => "Segoe UI",
+                Language::Ko => "Malgun Gothic",
                 _ => "Microsoft YaHei UI",
             })
             .on_key_down(cx.listener(Self::keyboard))
@@ -3454,13 +3626,15 @@ impl Render for CapselleUi {
             p.window
         } else {
             let opacity = match self.settings.material.as_str() {
-                "mica" | "mica_alt" => 0xD0,
-                _ => 0x98,
+                "mica" | "mica_alt" => 0xC0,
+                _ => 0x80,
             };
-            with_alpha(p.window, opacity)
+            rgba_with_alpha(p.window, opacity)
         };
         let body = match self.page {
-            Page::Home => self.home(cx).into_any_element(),
+            Page::Home => self
+                .home(window.viewport_size().width >= px(1000.), cx)
+                .into_any_element(),
             Page::Keys => self.key_rows(cx).into_any_element(),
             Page::Settings => self
                 .settings(window.viewport_size().width >= px(1024.), cx)
@@ -3514,17 +3688,28 @@ impl Render for CapselleUi {
                     })
                     .child(content)
                     .when(recording || !self.notice.is_empty(), |s| {
+                        let message = if recording {
+                            self.tr("录制中，按 Esc 取消").to_string()
+                        } else {
+                            self.notice.clone()
+                        };
+                        let message_id = format!("status-message-{recording}-{}", message.len());
                         s.child(
                             div()
+                                .id(message_id.clone())
                                 .flex_shrink_0()
                                 .py_2()
                                 .text_size(px(13.))
                                 .text_color(rgb(p.muted))
-                                .child(if recording {
-                                    self.tr("录制中，按 Esc 取消").to_string()
-                                } else {
-                                    self.notice.clone()
-                                }),
+                                .child(message)
+                                .with_animation(
+                                    message_id,
+                                    Animation::new(Duration::from_millis(170))
+                                        .with_easing(pane_ease),
+                                    |style, progress| {
+                                        style.top(px(5. * (1. - progress))).opacity(progress)
+                                    },
+                                ),
                         )
                     })
                     .when(self.dirty(), |s| s.child(self.draft_bar(cx))),

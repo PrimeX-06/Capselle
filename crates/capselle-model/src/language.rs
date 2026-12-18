@@ -19,6 +19,10 @@ pub enum Language {
     Es,
     #[serde(rename = "fr")]
     Fr,
+    #[serde(rename = "de")]
+    De,
+    #[serde(rename = "ko")]
+    Ko,
 }
 
 impl Language {
@@ -37,6 +41,12 @@ impl Language {
         }
         if primary == "fr" {
             return Self::Fr;
+        }
+        if primary == "de" {
+            return Self::De;
+        }
+        if primary == "ko" {
+            return Self::Ko;
         }
         if primary != "zh" {
             return Self::En;
@@ -71,6 +81,8 @@ impl Language {
             translated_text(Self::Ja, en, en),
             translated_text(Self::Es, en, en),
             translated_text(Self::Fr, en, en),
+            translated_text(Self::De, en, en),
+            translated_text(Self::Ko, en, en),
         )
     }
 
@@ -85,6 +97,8 @@ impl Language {
         ja: &'static str,
         es: &'static str,
         fr: &'static str,
+        de: &'static str,
+        ko: &'static str,
     ) -> &'static str {
         match self.resolved() {
             Self::ZhCn => cn,
@@ -93,10 +107,410 @@ impl Language {
             Self::Ja => translated_text(self, ja, en),
             Self::Es => translated_text(self, es, en),
             Self::Fr => translated_text(self, fr, en),
+            Self::De => translated_text(self, de, en),
+            Self::Ko => translated_text(self, ko, en),
             Self::En | Self::System => en,
         }
     }
 }
+
+/// Static German and Korean translations for every fixed English source used
+/// by model action names and the runtime, status, and CLI messages below.
+const DE_KO_TRANSLATIONS: &[(&str, &str, &str)] = &[
+    ("Move", "Bewegen", "이동"),
+    ("Select", "Auswählen", "선택"),
+    ("line", "Zeile", "줄"),
+    ("character", "Zeichen", "글자"),
+    ("word", "Wort", "단어"),
+    (" to ", " bis ", "까지"),
+    ("start of line", "Zeilenanfang", "줄 시작"),
+    ("end of line", "Zeilenende", "줄 끝"),
+    ("start of document", "Dokumentanfang", "문서 시작"),
+    ("end of document", "Dokumentende", "문서 끝"),
+    (
+        "Select current word",
+        "Aktuelles Wort auswählen",
+        "현재 단어 선택",
+    ),
+    (
+        "Select current line",
+        "Aktuelle Zeile auswählen",
+        "현재 줄 선택",
+    ),
+    (
+        "Delete previous character",
+        "Vorheriges Zeichen löschen",
+        "이전 글자 삭제",
+    ),
+    (
+        "Delete next character",
+        "Nächstes Zeichen löschen",
+        "다음 글자 삭제",
+    ),
+    (
+        "Delete previous word",
+        "Vorheriges Wort löschen",
+        "이전 단어 삭제",
+    ),
+    (
+        "Delete next word",
+        "Nächstes Wort löschen",
+        "다음 단어 삭제",
+    ),
+    (
+        "Delete to start of line",
+        "Bis zum Zeilenanfang löschen",
+        "줄 시작까지 삭제",
+    ),
+    (
+        "Delete to end of line",
+        "Bis zum Zeilenende löschen",
+        "줄 끝까지 삭제",
+    ),
+    (
+        "Delete to start of document",
+        "Bis zum Dokumentanfang löschen",
+        "문서 시작까지 삭제",
+    ),
+    (
+        "Delete to end of document",
+        "Bis zum Dokumentende löschen",
+        "문서 끝까지 삭제",
+    ),
+    (
+        "Delete current line",
+        "Aktuelle Zeile löschen",
+        "현재 줄 삭제",
+    ),
+    (
+        "Delete all content",
+        "Gesamten Inhalt löschen",
+        "전체 내용 삭제",
+    ),
+    ("Send Enter", "Eingabetaste senden", "Enter 키 보내기"),
+    (
+        "Insert line below",
+        "Darunter eine neue Zeile einfügen",
+        "아래에 새 줄 삽입",
+    ),
+    ("Toggle Caps Lock", "Caps Lock umschalten", "Caps Lock 전환"),
+    (
+        "Increase window opacity",
+        "Fensterdeckkraft erhöhen",
+        "창 불투명도 높이기",
+    ),
+    (
+        "Decrease window opacity",
+        "Fensterdeckkraft verringern",
+        "창 불투명도 낮추기",
+    ),
+    ("Move window", "Fenster verschieben", "창 이동"),
+    ("Resize window", "Fenstergröße ändern", "창 크기 조정"),
+    (
+        "Snap window left",
+        "Fenster links andocken",
+        "창을 왼쪽에 맞추기",
+    ),
+    (
+        "Snap window right",
+        "Fenster rechts andocken",
+        "창을 오른쪽에 맞추기",
+    ),
+    (
+        "Maximize / restore",
+        "Maximieren / wiederherstellen",
+        "최대화 / 복원",
+    ),
+    (
+        "Move to previous monitor",
+        "Auf den vorherigen Monitor verschieben",
+        "이전 모니터로 이동",
+    ),
+    (
+        "Move to next monitor",
+        "Auf den nächsten Monitor verschieben",
+        "다음 모니터로 이동",
+    ),
+    (
+        "Toggle always on top",
+        "Immer im Vordergrund umschalten",
+        "항상 위에 표시 전환",
+    ),
+    (
+        "Minimize current window",
+        "Aktuelles Fenster minimieren",
+        "현재 창 최소화",
+    ),
+    ("Cursor", "Cursorbewegung", "커서 이동"),
+    ("Text Selection", "Textauswahl", "텍스트 선택"),
+    ("Editing", "Bearbeiten", "편집"),
+    ("Window", "Fenster", "창 관리"),
+    ("System", "System", "시스템"),
+    ("More…", "Mehr…", "더 보기…"),
+    ("Send keys", "Tasten senden", "키 입력 보내기"),
+    ("Open", "Öffnen", "열기"),
+    ("Run program", "Programm ausführen", "프로그램 실행"),
+    ("Run command", "Befehl ausführen", "명령 실행"),
+    ("Action sequence", "Aktionsfolge", "동작 시퀀스"),
+    ("Enter layer", "Ebene betreten", "레이어 진입"),
+    ("Leave layer", "Ebene verlassen", "레이어 나가기"),
+    ("Switch layer", "Ebene wechseln", "레이어 전환"),
+    ("Continue", "Fortfahren", "계속"),
+    ("Block", "Blockieren", "차단"),
+    ("No action", "Keine Aktion", "동작 없음"),
+    (
+        "The active profile is invalid.",
+        "Das aktive Profil ist ungültig.",
+        "현재 프로필이 유효하지 않습니다.",
+    ),
+    (
+        "Could not set tray message permissions.",
+        "Die Berechtigungen für Taskleistenmeldungen konnten nicht festgelegt werden.",
+        "트레이 메시지 권한을 설정하지 못했습니다.",
+    ),
+    (
+        "Could not install the global keyboard hook.",
+        "Der globale Tastatur-Hook konnte nicht installiert werden.",
+        "전역 키보드 후크를 설치하지 못했습니다.",
+    ),
+    (
+        "Could not initialize IPC.",
+        "Die IPC-Kommunikation konnte nicht initialisiert werden.",
+        "IPC를 초기화하지 못했습니다.",
+    ),
+    (
+        "Caps · Esc to cancel\r\n\r\n",
+        "Caps · Esc zum Abbrechen\r\n\r\n",
+        "Caps · Esc로 취소\r\n\r\n",
+    ),
+    (
+        "Capselle timed out while stopping keyboard mapping.",
+        "Beim Beenden der Tastaturzuordnung ist bei Capselle eine Zeitüberschreitung aufgetreten.",
+        "Capselle에서 키 매핑을 중지하는 중 시간이 초과되었습니다.",
+    ),
+    (
+        "Capselle · Caps navigation",
+        "Capselle · Caps-Navigation",
+        "Capselle · Caps 내비게이션",
+    ),
+    (
+        "Could not confirm shutdown with the settings window.",
+        "Das Herunterfahren konnte über das Einstellungsfenster nicht bestätigt werden.",
+        "설정 창에서 종료를 확인하지 못했습니다.",
+    ),
+    (
+        "Could not convert the user SID to text.",
+        "Die Benutzer-SID konnte nicht in Text umgewandelt werden.",
+        "사용자 SID를 텍스트로 변환하지 못했습니다.",
+    ),
+    (
+        "Could not identify the Windows session.",
+        "Die Windows-Sitzung konnte nicht ermittelt werden.",
+        "Windows 세션을 확인하지 못했습니다.",
+    ),
+    (
+        "Could not load settings.",
+        "Die Einstellungen konnten nicht geladen werden.",
+        "설정을 불러오지 못했습니다.",
+    ),
+    (
+        "Could not load the profile.",
+        "Das Profil konnte nicht geladen werden.",
+        "프로필을 불러오지 못했습니다.",
+    ),
+    (
+        "Could not open the startup registry key",
+        "Der Autostart-Registrierungsschlüssel konnte nicht geöffnet werden",
+        "시작 프로그램 레지스트리 키를 열지 못했습니다",
+    ),
+    (
+        "Could not read the user SID.",
+        "Die Benutzer-SID konnte nicht gelesen werden.",
+        "사용자 SID를 읽지 못했습니다.",
+    ),
+    (
+        "Could not resume keyboard mapping.",
+        "Die Tastaturzuordnung konnte nicht fortgesetzt werden.",
+        "키 매핑을 재개하지 못했습니다.",
+    ),
+    (
+        "Could not start keyboard mapping.",
+        "Die Tastaturzuordnung konnte nicht gestartet werden.",
+        "키 매핑을 시작하지 못했습니다.",
+    ),
+    (
+        "Could not start the Capselle service.",
+        "Der Capselle-Dienst konnte nicht gestartet werden.",
+        "Capselle 서비스를 시작하지 못했습니다.",
+    ),
+    (
+        "Could not update startup settings.",
+        "Die Autostarteinstellungen konnten nicht aktualisiert werden.",
+        "시작 설정을 업데이트하지 못했습니다.",
+    ),
+    (
+        "Could not update the startup registry key",
+        "Der Autostart-Registrierungsschlüssel konnte nicht aktualisiert werden",
+        "시작 프로그램 레지스트리 키를 업데이트하지 못했습니다",
+    ),
+    (
+        "Could not verify the client’s identity.",
+        "Die Identität des Clients konnte nicht überprüft werden.",
+        "클라이언트의 신원을 확인하지 못했습니다.",
+    ),
+    ("English", "Englisch", "영어"),
+    ("English (System)", "Englisch (System)", "영어 (시스템)"),
+    (
+        "File Explorer is unavailable.",
+        "Der Datei-Explorer ist nicht verfügbar.",
+        "파일 탐색기를 사용할 수 없습니다.",
+    ),
+    (
+        "Input service restarted.",
+        "Der Eingabedienst wurde neu gestartet.",
+        "입력 서비스를 다시 시작했습니다.",
+    ),
+    (
+        "Invalid profile. The previous profile is still active.",
+        "Ungültiges Profil. Das vorherige Profil bleibt aktiv.",
+        "프로필이 유효하지 않습니다. 이전 프로필을 계속 사용합니다.",
+    ),
+    (
+        "Invalid request size.",
+        "Ungültige Anforderungsgröße.",
+        "요청 크기가 올바르지 않습니다.",
+    ),
+    (
+        "Invalid request.",
+        "Ungültige Anfrage.",
+        "요청이 올바르지 않습니다.",
+    ),
+    (
+        "Open settings and enable keyboard mapping",
+        "Öffnen Sie die Einstellungen und aktivieren Sie die Tastaturzuordnung",
+        "설정을 열고 키 매핑을 켜세요",
+    ),
+    (
+        "Open the key editor and enable mapping",
+        "Öffnen Sie den Tasten-Editor und aktivieren Sie die Zuordnung",
+        "키 편집기를 열고 매핑을 켜세요",
+    ),
+    (
+        "Opening targets is disabled in administrator mode.",
+        "Das Öffnen von Zielen ist im Administratormodus deaktiviert.",
+        "관리자 모드에서는 대상 열기가 비활성화됩니다.",
+    ),
+    (
+        "Pass to Windows",
+        "An Windows weitergeben",
+        "Windows에 전달",
+    ),
+    ("Print version", "Version anzeigen", "버전 표시"),
+    (
+        "Running programs is disabled in administrator mode.",
+        "Das Ausführen von Programmen ist im Administratormodus deaktiviert.",
+        "관리자 모드에서는 프로그램 실행이 비활성화됩니다.",
+    ),
+    (
+        "Select a valid binding in Capselle settings to record a key.",
+        "Wählen Sie in den Capselle-Einstellungen eine gültige Zuordnung aus, um eine Taste aufzuzeichnen.",
+        "Capselle 설정에서 유효한 매핑을 선택한 뒤 키를 기록하세요.",
+    ),
+    (
+        "Settings could not open. Please reopen Capselle.",
+        "Die Einstellungen konnten nicht geöffnet werden. Bitte starten Sie Capselle erneut.",
+        "설정을 열지 못했습니다. Capselle을 다시 실행하세요.",
+    ),
+    (
+        "Start tray and keyboard mapping only",
+        "Nur Taskleiste und Tastaturzuordnung starten",
+        "트레이와 키 매핑만 시작",
+    ),
+    (
+        "The background service could not resume keyboard mapping.",
+        "Der Hintergrunddienst konnte die Tastaturzuordnung nicht fortsetzen.",
+        "백그라운드 서비스가 키 매핑을 재개하지 못했습니다.",
+    ),
+    (
+        "The background service exited.",
+        "Der Hintergrunddienst wurde beendet.",
+        "백그라운드 서비스가 종료되었습니다.",
+    ),
+    (
+        "The background service failed to start.",
+        "Der Hintergrunddienst konnte nicht gestartet werden.",
+        "백그라운드 서비스를 시작하지 못했습니다.",
+    ),
+    (
+        "The input service did not confirm the restart.",
+        "Der Eingabedienst hat den Neustart nicht bestätigt.",
+        "입력 서비스가 재시작을 확인하지 않았습니다.",
+    ),
+    (
+        "The profile does not explicitly authorize this command.",
+        "Das Profil autorisiert diesen Befehl nicht ausdrücklich.",
+        "프로필에서 이 명령을 명시적으로 허용하지 않았습니다.",
+    ),
+    (
+        "Too many keystrokes in one batch.",
+        "Zu viele Tastenanschläge in einem Stapel.",
+        "한 번에 너무 많은 키 입력이 있습니다.",
+    ),
+    (
+        "Tray action failed.",
+        "Die Taskleistenaktion ist fehlgeschlagen.",
+        "트레이 작업에 실패했습니다.",
+    ),
+    (
+        "Unlock Windows before restarting the input service.",
+        "Entsperren Sie Windows, bevor Sie den Eingabedienst neu starten.",
+        "입력 서비스를 다시 시작하기 전에 Windows 잠금을 해제하세요.",
+    ),
+    ("Usage:", "Verwendung:", "사용법:"),
+    (
+        "Windows could not open settings.",
+        "Windows konnte die Einstellungen nicht öffnen.",
+        "Windows에서 설정을 열지 못했습니다.",
+    ),
+    (
+        "Windows could not open the target",
+        "Windows konnte das Ziel nicht öffnen",
+        "Windows에서 대상을 열지 못했습니다",
+    ),
+    (
+        "Windows may have blocked input due to UIPI or desktop isolation.",
+        "Windows hat die Eingabe möglicherweise aufgrund von UIPI oder Desktopisolation blockiert.",
+        "UIPI 또는 데스크톱 격리로 인해 Windows가 입력을 차단했을 수 있습니다.",
+    ),
+    (
+        "Segoe UI Variable Text",
+        "Segoe UI Variable Text",
+        "Segoe UI Variable Text",
+    ),
+    (
+        "The background service did not report mapping status within 5 seconds and was stopped.",
+        "Der Hintergrunddienst hat den Zuordnungsstatus nicht innerhalb von 5 Sekunden gemeldet und wurde beendet.",
+        "백그라운드 서비스가 5초 안에 매핑 상태를 보고하지 않아 중지되었습니다.",
+    ),
+    (
+        "Windows blocked simulated input; mapping is paused. Restart the input service to restore it.",
+        "Windows hat die simulierte Eingabe blockiert; die Zuordnung ist pausiert. Starten Sie den Eingabedienst neu, um sie wiederherzustellen.",
+        "Windows에서 입력 시뮬레이션을 차단해 매핑이 일시 중지되었습니다. 입력 서비스를 다시 시작해 복구하세요.",
+    ),
+];
+
+fn translated_de_ko(language: Language, en: &'static str) -> Option<&'static str> {
+    DE_KO_TRANSLATIONS.iter().find_map(|(source, de, ko)| {
+        (*source == en).then_some(match language {
+            Language::De => *de,
+            Language::Ko => *ko,
+            _ => return None,
+        })
+    })
+}
+
+/// Count of fixed model/runtime sources translated to German and Korean.
+pub const DE_KO_TRANSLATION_SOURCE_COUNT: usize = DE_KO_TRANSLATIONS.len();
 
 fn translated_text(language: Language, requested: &'static str, en: &'static str) -> &'static str {
     if requested != en {
@@ -298,6 +712,9 @@ fn translated_es_fr(language: Language, en: &'static str) -> &'static str {
 }
 
 fn translated_runtime(language: Language, en: &'static str) -> &'static str {
+    if matches!(language, Language::De | Language::Ko) {
+        return translated_de_ko(language, en).unwrap_or(en);
+    }
     match (language, en) {
         (Language::Ja, "Caps · Esc to cancel\r\n\r\n") => "Caps · Escでキャンセル\r\n\r\n",
         (Language::Es, "Caps · Esc to cancel\r\n\r\n") => "Caps · Esc para cancelar\r\n\r\n",

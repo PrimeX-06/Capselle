@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![windows_subsystem = "windows"]
 
 use capselle_windows::{
     activate_mapping, current_language, protocol::Request, request, show_startup_error,

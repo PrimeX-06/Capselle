@@ -136,6 +136,33 @@ pub fn foreground_info(hwnd: isize) -> (String, String, u32) {
         (exe, String::from_utf16_lossy(&title[..n]), pid)
     }
 }
+pub fn is_fullscreen_window(hwnd: isize) -> bool {
+    unsafe {
+        let hwnd = hwnd as HWND;
+        if hwnd.is_null() || IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
+            return false;
+        }
+        let mut window = RECT::default();
+        if GetWindowRect(hwnd, &mut window) == 0 {
+            return false;
+        }
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_null() {
+            return false;
+        }
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return false;
+        }
+        window.left <= info.rcMonitor.left
+            && window.top <= info.rcMonitor.top
+            && window.right >= info.rcMonitor.right
+            && window.bottom >= info.rcMonitor.bottom
+    }
+}
 pub fn process_image(pid: u32) -> Option<PathBuf> {
     unsafe {
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);

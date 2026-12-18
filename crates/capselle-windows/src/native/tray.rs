@@ -5,7 +5,7 @@ use windows_sys::Win32::UI::{Controls::*, Input::KeyboardAndMouse::*};
 const WIDTH: i32 = 248;
 const HEIGHT: i32 = 228;
 const ROW_HEIGHT: i32 = 38;
-const ITEMS: [(i32, u32, &str, [&str; 7]); 4] = [
+const ITEMS: [(i32, u32, &str, [&str; 9]); 4] = [
     (
         58,
         TRAY_SETTINGS,
@@ -18,6 +18,8 @@ const ITEMS: [(i32, u32, &str, [&str; 7]); 4] = [
             "Capselleを開く",
             "Abrir Capselle",
             "Ouvrir Capselle",
+            "Capselle öffnen",
+            "Capselle 열기",
         ],
     ),
     (
@@ -32,6 +34,8 @@ const ITEMS: [(i32, u32, &str, [&str; 7]); 4] = [
             "キー編集",
             "Editor de teclas",
             "Éditeur de touches",
+            "Tasten bearbeiten",
+            "키 편집",
         ],
     ),
     (
@@ -46,6 +50,8 @@ const ITEMS: [(i32, u32, &str, [&str; 7]); 4] = [
             "入力サービスを再起動",
             "Reiniciar el servicio de entrada",
             "Redémarrer le service de saisie",
+            "Eingabedienst neu starten",
+            "입력 서비스 다시 시작",
         ],
     ),
     (
@@ -60,6 +66,8 @@ const ITEMS: [(i32, u32, &str, [&str; 7]); 4] = [
             "Capselleを終了",
             "Salir de Capselle",
             "Quitter Capselle",
+            "Capselle beenden",
+            "Capselle 종료",
         ],
     ),
 ];
@@ -230,13 +238,13 @@ impl MenuState {
             let color = |light: u32, dark: u32| {
                 crate::accent_color_from_registry(if self.dark { dark } else { light })
             };
-            let text = color(0x202024, 0xf1f1f3);
-            let secondary = color(0x404046, 0xededf0);
+            let text = color(0x242433, 0xf3f2f7);
+            let secondary = color(0x55576b, 0xc0bfca);
             let brush = GetStockObject(DC_BRUSH);
             SelectObject(dc, brush);
             SelectObject(dc, GetStockObject(NULL_PEN));
             SetBkMode(dc, TRANSPARENT as i32);
-            SetDCBrushColor(dc, color(0xf6f6f8, 0x1c1c20));
+            SetDCBrushColor(dc, color(0xf5f5f8, 0x1b1b20));
             FillRect(dc, &bounds, brush);
             let px = |n| self.px(n);
             let label = |x, top, height, face: &str, size, weight, tint, value: &str| {
@@ -269,7 +277,7 @@ impl MenuState {
                     wide(value).as_ptr(),
                     -1,
                     &mut rect,
-                    DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+                    DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS,
                 );
                 SelectObject(dc, old);
                 DeleteObject(font);
@@ -310,7 +318,7 @@ impl MenuState {
                 "Microsoft JhengHei UI",
                 "Microsoft JhengHei UI",
             );
-            let status_x = if language == Language::En { 182 } else { 196 };
+            let status_x = 132;
             Ellipse(dc, px(status_x - 13), px(23), px(status_x - 6), px(30));
             label(
                 status_x,
@@ -329,6 +337,8 @@ impl MenuState {
                         "一時停止中",
                         "En pausa",
                         "En pause",
+                        "Pausiert",
+                        "일시 중지",
                     )
                 } else {
                     language.text_localized(
@@ -339,10 +349,12 @@ impl MenuState {
                         "実行中",
                         "En ejecución",
                         "En cours",
+                        "Läuft",
+                        "실행 중",
                     )
                 },
             );
-            SetDCBrushColor(dc, color(0xdddddf, 0x414146));
+            SetDCBrushColor(dc, color(0xd9dae2, 0x3a3b44));
             for y in [52, 177] {
                 FillRect(
                     dc,
@@ -355,16 +367,17 @@ impl MenuState {
                     brush,
                 );
             }
-            for (index, &(top, _, glyph, [en, cn, hk, tw, ja, es, fr])) in ITEMS.iter().enumerate()
+            for (index, &(top, _, glyph, [en, cn, hk, tw, ja, es, fr, de, ko])) in
+                ITEMS.iter().enumerate()
             {
                 if self.selected.get() == Some(index) {
                     let pressed = self.pressed.get() == Some(index);
                     SetDCBrushColor(
                         dc,
                         if pressed {
-                            color(0xe0e0e0, 0x474747)
+                            color(0xdfe1ed, 0x41434d)
                         } else {
-                            color(0xeaeaea, 0x393939)
+                            color(0xe9eaf2, 0x34353e)
                         },
                     );
                     RoundRect(
@@ -395,7 +408,7 @@ impl MenuState {
                     14,
                     400,
                     text,
-                    language.text_localized(en, cn, hk, tw, ja, es, fr),
+                    language.text_localized(en, cn, hk, tw, ja, es, fr, de, ko),
                 );
             }
             RestoreDC(dc, saved);
