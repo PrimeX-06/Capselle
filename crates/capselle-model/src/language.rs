@@ -329,9 +329,9 @@ const DE_KO_TRANSLATIONS: &[(&str, &str, &str)] = &[
         "사용자 SID를 읽지 못했습니다.",
     ),
     (
-        "Could not resume keyboard mapping.",
-        "Die Tastaturzuordnung konnte nicht fortgesetzt werden.",
-        "키 매핑을 재개하지 못했습니다.",
+        "Could not change keyboard mapping state.",
+        "Der Status der Tastaturzuordnung konnte nicht geändert werden.",
+        "키 매핑 상태를 변경하지 못했습니다.",
     ),
     (
         "Could not start keyboard mapping.",
@@ -427,9 +427,9 @@ const DE_KO_TRANSLATIONS: &[(&str, &str, &str)] = &[
         "트레이와 키 매핑만 시작",
     ),
     (
-        "The background service could not resume keyboard mapping.",
-        "Der Hintergrunddienst konnte die Tastaturzuordnung nicht fortsetzen.",
-        "백그라운드 서비스가 키 매핑을 재개하지 못했습니다.",
+        "The background service did not apply the mapping state change.",
+        "Der Hintergrunddienst hat die Änderung des Zuordnungsstatus nicht übernommen.",
+        "백그라운드 서비스가 키 매핑 상태 변경을 적용하지 않았습니다.",
     ),
     (
         "The background service exited.",
@@ -778,14 +778,14 @@ fn translated_runtime(language: Language, en: &'static str) -> &'static str {
         (Language::Fr, "Could not read the user SID.") => {
             "Impossible de lire le SID de l’utilisateur."
         }
-        (Language::Ja, "Could not resume keyboard mapping.") => {
-            "キーマッピングを再開できませんでした。"
+        (Language::Ja, "Could not change keyboard mapping state.") => {
+            "キーマッピングの状態を変更できませんでした。"
         }
-        (Language::Es, "Could not resume keyboard mapping.") => {
-            "No se pudieron reanudar las asignaciones del teclado."
+        (Language::Es, "Could not change keyboard mapping state.") => {
+            "No se pudo cambiar el estado de las asignaciones del teclado."
         }
-        (Language::Fr, "Could not resume keyboard mapping.") => {
-            "Impossible de reprendre les raccourcis clavier."
+        (Language::Fr, "Could not change keyboard mapping state.") => {
+            "Impossible de modifier l’état des raccourcis clavier."
         }
         (Language::Ja, "Could not start keyboard mapping.") => {
             "キーマッピングを開始できませんでした。"
@@ -932,14 +932,14 @@ fn translated_runtime(language: Language, en: &'static str) -> &'static str {
         (Language::Fr, "Start tray and keyboard mapping only") => {
             "Démarrer uniquement la zone de notification et les raccourcis clavier"
         }
-        (Language::Ja, "The background service could not resume keyboard mapping.") => {
-            "バックグラウンドサービスはキーマッピングを再開できませんでした。"
+        (Language::Ja, "The background service did not apply the mapping state change.") => {
+            "バックグラウンドサービスはマッピング状態の変更を適用しませんでした。"
         }
-        (Language::Es, "The background service could not resume keyboard mapping.") => {
-            "El servicio en segundo plano no pudo reanudar las asignaciones del teclado."
+        (Language::Es, "The background service did not apply the mapping state change.") => {
+            "El servicio en segundo plano no aplicó el cambio de estado de las asignaciones."
         }
-        (Language::Fr, "The background service could not resume keyboard mapping.") => {
-            "Le service d’arrière-plan n’a pas pu reprendre les raccourcis clavier."
+        (Language::Fr, "The background service did not apply the mapping state change.") => {
+            "Le service d’arrière-plan n’a pas appliqué le changement d’état des raccourcis."
         }
         (
             Language::Ja,

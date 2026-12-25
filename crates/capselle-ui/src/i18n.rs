@@ -15,6 +15,7 @@ pub(super) fn text(language: Language, source: &'static str) -> &'static str {
         "光标移动" => ("Cursor", "光标移动", "游標移動", "游標移動"),
         "文字选区" => ("Text Selection", "文字选区", "文字選取", "文字選取"),
         "删除与编辑" => ("Editing", "删除与编辑", "刪除與編輯", "刪除與編輯"),
+        "窗口操作" => ("Windows", "窗口操作", "視窗操作", "視窗操作"),
         "自定义映射" => ("Custom Mappings", "自定义映射", "自訂對應", "自訂對應"),
         "保存设置失败" => (
             "Could not save settings",
@@ -132,6 +133,7 @@ pub(super) fn text(language: Language, source: &'static str) -> &'static str {
             "無法連線至按鍵對應服務",
         ),
         "恢复映射" => ("Resume Mapping", "恢复映射", "還原對應", "還原對應"),
+        "暂停映射" => ("Pause Mapping", "暂停映射", "暫停對應", "暫停對應"),
         "重新连接" => ("Reconnect", "重新连接", "重新連線", "重新連線"),
         "当前方案" => ("Current Profile", "当前方案", "目前方案", "目前方案"),
         "编辑键位" => ("Edit Keys", "编辑键位", "編輯按鍵", "編輯按鍵"),
@@ -306,6 +308,16 @@ pub(super) fn text(language: Language, source: &'static str) -> &'static str {
         "语言" => ("Language", "语言", "語言", "語言"),
         "透明效果" => ("Transparency", "透明效果", "透明效果", "透明效果"),
         "背景材质" => ("Backdrop", "背景材质", "背景材質", "背景材質"),
+        "注入方式" => ("Injection method", "注入方式", "注入方式", "注入方式"),
+        "扫描码" => ("Scan code", "扫描码", "掃描碼", "掃描碼"),
+        "虚拟键" => ("Virtual key", "虚拟键", "虛擬鍵", "虛擬鍵"),
+        "传统事件" => ("Legacy event", "传统事件", "傳統事件", "傳統事件"),
+        "注入方式可能影响游戏反作弊兼容性。" => (
+            "The injection method may affect game anti-cheat compatibility.",
+            "注入方式可能影响游戏反作弊兼容性。",
+            "注入方式可能影響遊戲反作弊相容性。",
+            "注入方式可能影響遊戲反作弊相容性。",
+        ),
         "纯色" => ("Solid color", "纯色", "純色", "純色"),
         "开机自启" => ("Start with Windows", "开机自启", "開機時啟動", "開機時啟動"),
         "启动时隐藏窗口" => (
@@ -560,6 +572,7 @@ fn german_korean(language: Language, source: &'static str) -> Option<&'static st
             "키 매핑 서비스에 연결하지 못했습니다",
         ),
         "恢复映射" => ("Zuordnung fortsetzen", "매핑 다시 시작"),
+        "暂停映射" => ("Zuordnung pausieren", "매핑 일시 중지"),
         "重新连接" => ("Erneut verbinden", "다시 연결"),
         "当前方案" => ("Aktuelles Profil", "현재 프로필"),
         "编辑键位" => ("Tasten bearbeiten", "키 편집"),
@@ -670,6 +683,14 @@ fn german_korean(language: Language, source: &'static str) -> Option<&'static st
         "语言" => ("Sprache", "언어"),
         "透明效果" => ("Transparenzeffekt", "투명 효과"),
         "背景材质" => ("Hintergrundmaterial", "배경 재질"),
+        "注入方式" => ("Eingabemethode", "입력 방식"),
+        "扫描码" => ("Scan-Code", "스캔 코드"),
+        "虚拟键" => ("Virtuelle Taste", "가상 키"),
+        "传统事件" => ("Legacy-Ereignis", "레거시 이벤트"),
+        "注入方式可能影响游戏反作弊兼容性。" => (
+            "Die Eingabemethode kann die Kompatibilität mit Anti-Cheat-Systemen beeinflussen.",
+            "입력 방식은 게임 안티치트 호환성에 영향을 줄 수 있습니다.",
+        ),
         "纯色" => ("Einfarbig", "단색"),
         "开机自启" => ("Mit Windows starten", "Windows 시작 시 실행"),
         "启动时隐藏窗口" => ("Fenster beim Start ausblenden", "시작할 때 창 숨기기"),
@@ -870,6 +891,27 @@ fn translated(language: Language, source: &'static str) -> Option<&'static str> 
         (Language::Ja, "透明效果") => "透明効果",
         (Language::Es, "透明效果") => "Transparencia",
         (Language::Fr, "透明效果") => "Transparence",
+        (Language::Ja, "注入方式") => "入力方式",
+        (Language::Es, "注入方式") => "Método de inyección",
+        (Language::Fr, "注入方式") => "Méthode d’injection",
+        (Language::Ja, "扫描码") => "スキャンコード",
+        (Language::Es, "扫描码") => "Código de escaneo",
+        (Language::Fr, "扫描码") => "Code de balayage",
+        (Language::Ja, "虚拟键") => "仮想キー",
+        (Language::Es, "虚拟键") => "Tecla virtual",
+        (Language::Fr, "虚拟键") => "Touche virtuelle",
+        (Language::Ja, "传统事件") => "従来イベント",
+        (Language::Es, "传统事件") => "Evento heredado",
+        (Language::Fr, "传统事件") => "Événement hérité",
+        (Language::Ja, "注入方式可能影响游戏反作弊兼容性。") => {
+            "入力方式はゲームのアンチチート互換性に影響する可能性があります。"
+        }
+        (Language::Es, "注入方式可能影响游戏反作弊兼容性。") => {
+            "El método de inyección puede afectar la compatibilidad con el antitrampas del juego."
+        }
+        (Language::Fr, "注入方式可能影响游戏反作弊兼容性。") => {
+            "La méthode d’injection peut affecter la compatibilité avec l’anti-triche."
+        }
         (Language::Ja, "背景材质") => "背景の素材",
         (Language::Es, "背景材质") => "Material de fondo",
         (Language::Fr, "背景材质") => "Matériau d’arrière-plan",
@@ -1019,6 +1061,9 @@ fn extra_translated(language: Language, source: &'static str) -> Option<&'static
         (Language::Ja, "恢复映射") => "マッピングを再開",
         (Language::Es, "恢复映射") => "Reanudar asignaciones",
         (Language::Fr, "恢复映射") => "Reprendre les raccourcis",
+        (Language::Ja, "暂停映射") => "マッピングを一時停止",
+        (Language::Es, "暂停映射") => "Pausar asignaciones",
+        (Language::Fr, "暂停映射") => "Mettre en pause les raccourcis",
         (Language::Ja, "重新连接") => "再接続",
         (Language::Es, "重新连接") => "Reconectar",
         (Language::Fr, "重新连接") => "Reconnecter",

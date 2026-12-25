@@ -3,9 +3,9 @@ use std::cell::Cell;
 use windows_sys::Win32::UI::{Controls::*, Input::KeyboardAndMouse::*};
 
 const WIDTH: i32 = 248;
-const HEIGHT: i32 = 228;
+const HEIGHT: i32 = 266;
 const ROW_HEIGHT: i32 = 38;
-const ITEMS: [(i32, u32, &str, [&str; 9]); 4] = [
+const ITEMS: [(i32, u32, &str, [&str; 9]); 5] = [
     (
         58,
         TRAY_SETTINGS,
@@ -40,6 +40,22 @@ const ITEMS: [(i32, u32, &str, [&str; 9]); 4] = [
     ),
     (
         134,
+        TRAY_TOGGLE_PAUSE,
+        "",
+        [
+            "Pause or Resume Mapping",
+            "暂停/恢复映射",
+            "暫停/恢復對應",
+            "暫停/恢復對應",
+            "マッピングを一時停止/再開",
+            "Pausar/reanudar asignaciones",
+            "Mettre en pause/reprendre les raccourcis",
+            "Zuordnung pausieren/fortsetzen",
+            "매핑 일시 중지/재개",
+        ],
+    ),
+    (
+        172,
         TRAY_RESTART,
         "\u{E72C}",
         [
@@ -55,7 +71,7 @@ const ITEMS: [(i32, u32, &str, [&str; 9]); 4] = [
         ],
     ),
     (
-        182,
+        220,
         TRAY_EXIT,
         "\u{E7E8}",
         [
@@ -355,7 +371,7 @@ impl MenuState {
                 },
             );
             SetDCBrushColor(dc, color(0xd9dae2, 0x3a3b44));
-            for y in [52, 177] {
+            for y in [52, 210] {
                 FillRect(
                     dc,
                     &RECT {

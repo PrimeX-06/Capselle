@@ -113,6 +113,7 @@ fn run_agent() -> std::result::Result<(), String> {
             ),
         )
     })?;
+    set_injection_method(settings.injection_method);
     let state = Arc::new(AgentState {
         profile: RwLock::new(compiled.clone()),
         last_error: Mutex::new(None),
@@ -291,9 +292,17 @@ fn run_agent() -> std::result::Result<(), String> {
                         );
                     }
                 }
-                3 => {
+                TRAY_TOGGLE_PAUSE => {
                     let next = !PAUSED.load(Ordering::Relaxed);
-                    let _ = hooks.controller.send(HookControl::Pause(next));
+                    if let Err(error) = hooks.controller.send(HookControl::Pause(next)) {
+                        let prefix = current_language().text(
+                            "Tray action failed.",
+                            "托盘操作失败。",
+                            "通知區操作失敗。",
+                            "通知區操作失敗。",
+                        );
+                        host.tray_notice(&format!("{prefix} {error}"), true);
+                    }
                 }
                 TRAY_EXIT => {
                     close_settings_windows();
@@ -549,6 +558,9 @@ fn refresh_tick(
                 return false;
             }
             *state.profile.write().unwrap() = profile;
+        }
+        if applied.injection_method != settings.injection_method {
+            set_injection_method(settings.injection_method);
         }
         set_agent_language(settings.language);
         if applied.disable_hotkeys_fullscreen != settings.disable_hotkeys_fullscreen {

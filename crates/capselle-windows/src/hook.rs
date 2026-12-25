@@ -1,12 +1,12 @@
 use crate::protocol::CaptureMode;
 use capselle_engine::{CompiledProfile, Engine, KeyEvent, Output};
-use capselle_model::{Action, Language, key_name, localized_actions};
+use capselle_model::{Action, InjectionMethod, Language, key_name, localized_actions};
 use std::{
     cell::RefCell,
     fmt::Write,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
     time::Instant,
@@ -22,6 +22,7 @@ use windows_sys::Win32::{
 pub static FOREGROUND: AtomicIsize = AtomicIsize::new(0);
 pub static FOREGROUND_READY: AtomicBool = AtomicBool::new(false);
 pub static PHYSICAL_MODIFIERS: AtomicU64 = AtomicU64::new(0);
+static INJECTION_METHOD: AtomicU8 = AtomicU8::new(InjectionMethod::ScanCode as u8);
 pub static PAUSED: AtomicBool = AtomicBool::new(false);
 pub static CALLBACKS: AtomicU64 = AtomicU64::new(0);
 pub static DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -33,6 +34,16 @@ pub static CAPTURE_MODIFIERS: AtomicU64 = AtomicU64::new(0);
 pub static CAPTURE_COMPLETE: AtomicBool = AtomicBool::new(false);
 pub static CAPTURE_CAPS: AtomicBool = AtomicBool::new(false);
 pub static CAPTURE_WINDOW_PREFIX: AtomicBool = AtomicBool::new(false);
+pub fn set_injection_method(method: InjectionMethod) {
+    INJECTION_METHOD.store(method as u8, Ordering::Release);
+}
+fn injection_method() -> InjectionMethod {
+    match INJECTION_METHOD.load(Ordering::Acquire) {
+        1 => InjectionMethod::VirtualKey,
+        2 => InjectionMethod::Legacy,
+        _ => InjectionMethod::ScanCode,
+    }
+}
 pub static CAPTURE_CANCELLED: AtomicBool = AtomicBool::new(false);
 pub static INPUT_FAILED: AtomicBool = AtomicBool::new(false);
 
@@ -1394,8 +1405,12 @@ unsafe extern "system" fn keyboard_proc(code: i32, w: WPARAM, l: LPARAM) -> LRES
                 scan: 0,
                 down: false,
             }; 18];
-            let output_len = modified_tap(scan, d.tap_modifiers, &mut output);
-            if send_batch(&output[..output_len], s.engine.delivered_modifiers()).is_err() {
+            // Keep modifiers that are still physically held active. Only synthesize
+            // modifiers released before Caps, so system shortcuts receive one
+            // coherent modifier state instead of a release/repress sequence.
+            let held_modifiers = s.engine.delivered_modifiers();
+            let output_len = modified_tap(scan, d.tap_modifiers, held_modifiers, &mut output);
+            if send_batch(&output[..output_len], 0).is_err() {
                 s.engine.pause(true);
                 INPUT_FAILED.store(true, Ordering::Relaxed);
             }
@@ -1530,6 +1545,10 @@ fn send_batch(output: &[Output], physical_modifiers: u16) -> Result<usize, Batch
     if output.len() > 496 {
         return Err(BatchError::Limit);
     }
+    let method = injection_method();
+    if method == InjectionMethod::Legacy {
+        return send_legacy_batch(output, physical_modifiers);
+    }
     let mut batch = [INPUT::default(); 512];
     let mut n = 0;
     let physical = [
@@ -1544,17 +1563,17 @@ fn send_batch(output: &[Output], physical_modifiers: u16) -> Result<usize, Batch
     ];
     for (bit, scan) in physical {
         if physical_modifiers & bit != 0 {
-            batch[n] = input(scan, false);
+            batch[n] = input(scan, false, method);
             n += 1
         }
     }
     for op in output {
-        batch[n] = input(op.scan, op.down);
+        batch[n] = input(op.scan, op.down, method);
         n += 1
     }
     for (bit, scan) in physical {
         if physical_modifiers & bit != 0 {
-            batch[n] = input(scan, true);
+            batch[n] = input(scan, true, method);
             n += 1
         }
     }
@@ -1577,13 +1596,13 @@ fn send_batch(output: &[Output], physical_modifiers: u16) -> Result<usize, Batch
     }
     for (i, h) in held.iter().enumerate() {
         if *h {
-            repair[r] = input(i as u16, false);
+            repair[r] = input(i as u16, false, method);
             r += 1
         }
     }
     for (bit, scan) in physical {
         if physical_modifiers & bit != 0 {
-            repair[r] = input(scan, true);
+            repair[r] = input(scan, true, method);
             r += 1
         }
     }
@@ -1595,7 +1614,7 @@ fn send_batch(output: &[Output], physical_modifiers: u16) -> Result<usize, Batch
     Err(BatchError::Partial(sent, n))
 }
 
-fn modified_tap(scan: u16, modifiers: u16, output: &mut [Output; 18]) -> usize {
+fn send_legacy_batch(output: &[Output], physical_modifiers: u16) -> Result<usize, BatchError> {
     let physical = [
         (16, 29),
         (32, 0x11d),
@@ -1606,6 +1625,43 @@ fn modified_tap(scan: u16, modifiers: u16, output: &mut [Output; 18]) -> usize {
         (1024, 0x15b),
         (2048, 0x15c),
     ];
+    let mut count = 0;
+    for (bit, scan) in physical {
+        if physical_modifiers & bit != 0 {
+            legacy_input(scan, false);
+            count += 1;
+        }
+    }
+    for op in output {
+        legacy_input(op.scan, op.down);
+        count += 1;
+    }
+    for (bit, scan) in physical.into_iter().rev() {
+        if physical_modifiers & bit != 0 {
+            legacy_input(scan, true);
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn modified_tap(
+    scan: u16,
+    modifiers: u16,
+    held_modifiers: u16,
+    output: &mut [Output; 18],
+) -> usize {
+    let physical = [
+        (16, 29),
+        (32, 0x11d),
+        (64, 42),
+        (128, 54),
+        (256, 56),
+        (512, 0x138),
+        (1024, 0x15b),
+        (2048, 0x15c),
+    ];
+    let modifiers = modifiers & !held_modifiers;
     let mut len = 0;
     for (bit, key) in physical {
         if modifiers & bit != 0 {
@@ -1632,7 +1688,27 @@ fn modified_tap(scan: u16, modifiers: u16, output: &mut [Output; 18]) -> usize {
     len
 }
 
-fn input(scan: u16, down: bool) -> INPUT {
+fn input(scan: u16, down: bool, method: InjectionMethod) -> INPUT {
+    if method == InjectionMethod::VirtualKey {
+        let mapped_scan = if scan & 256 != 0 {
+            0xe000 | (scan & 255) as u32
+        } else {
+            scan as u32
+        };
+        let vk = unsafe { MapVirtualKeyW(mapped_scan, MAPVK_VSC_TO_VK_EX) } as u16;
+        return INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: if down { 0 } else { KEYEVENTF_KEYUP },
+                    time: 0,
+                    dwExtraInfo: crate::INJECTED_TAG,
+                },
+            },
+        };
+    }
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
@@ -1651,4 +1727,18 @@ fn input(scan: u16, down: bool) -> INPUT {
             },
         },
     }
+}
+
+fn legacy_input(scan: u16, down: bool) {
+    let mapped_scan = if scan & 256 != 0 {
+        0xe000 | (scan & 255) as u32
+    } else {
+        scan as u32
+    };
+    let vk = unsafe { MapVirtualKeyW(mapped_scan, MAPVK_VSC_TO_VK_EX) } as u8;
+    let mut flags = if down { 0 } else { KEYEVENTF_KEYUP };
+    if scan & 256 != 0 {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    unsafe { keybd_event(vk, (scan & 255) as u8, flags, crate::INJECTED_TAG) };
 }

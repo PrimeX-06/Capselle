@@ -8,13 +8,14 @@ use capselle_model::*;
 use capselle_windows::{
     activate_mapping,
     protocol::{CaptureMode, Request, Status},
-    request as agent_request, system_accent_color,
+    request as agent_request, set_mapping_paused, system_accent_color,
 };
 use gpui::{
     Animation, AnimationExt, App, Bounds, Context, FocusHandle, InteractiveElement, IntoElement,
     KeyDownEvent, PathPromptOptions, Render, Role, SharedString, SpringAnimation, SpringConfig,
     SpringPlayback, Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea,
-    WindowOptions, deferred, div, prelude::*, px, rgb, rgba, size,
+    WindowOptions, deferred, div, linear_color_stop, linear_gradient, prelude::*, px, rgb, rgba,
+    size,
 };
 use gpui_platform::application;
 use name_input::NameInput;
@@ -151,6 +152,15 @@ enum Category {
     Custom,
 }
 impl Category {
+    fn index(self) -> usize {
+        match self {
+            Self::Cursor => 0,
+            Self::Selection => 1,
+            Self::Edit => 2,
+            Self::Window => 3,
+            Self::Custom => 4,
+        }
+    }
     fn as_str(self) -> &'static str {
         match self {
             Self::Cursor => "cursor",
@@ -173,6 +183,7 @@ impl Category {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Palette {
+    dark: bool,
     window: u32,
     sidebar: u32,
     surface: u32,
@@ -222,6 +233,7 @@ impl Palette {
         let accent_soft = rgba_from_rgb(accent, if dark { 0x2C } else { 0x19 });
         if dark {
             Self {
+                dark: true,
                 window: 0x201F1DFF,
                 sidebar: 0x201F1DD8,
                 surface: 0x2A2927FF,
@@ -243,6 +255,7 @@ impl Palette {
             }
         } else {
             Self {
+                dark: false,
                 window: 0xF5F5F8FF,
                 sidebar: 0xF5F5F8C8,
                 surface: 0xFFFFFFFF,
@@ -289,6 +302,8 @@ struct CapselleUi {
     settings: Settings,
     page: Page,
     category: Category,
+    category_revision: u64,
+    category_direction: f32,
     focus: FocusHandle,
     recording: Option<String>,
     capture_generation: u64,
@@ -309,6 +324,7 @@ struct CapselleUi {
     page_revision: u64,
     profile_menu: bool,
     language_menu: Option<usize>,
+    hovered: Option<SharedString>,
     actions: Vec<ActionInfo>,
     profile_menu_index: usize,
     profiles: Vec<Profile>,
@@ -339,6 +355,22 @@ impl CapselleUi {
         self.language_menu = None;
         self.diagnostics = analyze(self.displayed_profile());
         self.save_settings();
+    }
+
+    fn set_hovered(&mut self, id: SharedString, hovered: bool, cx: &mut Context<Self>) {
+        if hovered {
+            if self.hovered.as_ref() != Some(&id) {
+                self.hovered = Some(id);
+                cx.notify();
+            }
+        } else if self.hovered.as_ref() == Some(&id) {
+            self.hovered = None;
+            cx.notify();
+        }
+    }
+
+    fn is_hovered(&self, id: &str) -> bool {
+        self.hovered.as_deref() == Some(id)
     }
 
     fn sync_rename_appearance(&self, cx: &mut Context<Self>) {
@@ -431,6 +463,8 @@ impl CapselleUi {
             settings,
             page,
             category: Category::Cursor,
+            category_revision: 0,
+            category_direction: 0.,
             focus: cx.focus_handle(),
             recording: None,
             capture_generation: 0,
@@ -451,6 +485,7 @@ impl CapselleUi {
             page_revision: 0,
             profile_menu: false,
             language_menu: None,
+            hovered: None,
             actions: localized_actions(language),
             profile_menu_index: 0,
             profiles,
@@ -478,6 +513,17 @@ impl CapselleUi {
                 },
             )
     }
+    fn focus_spring(&self) -> SpringAnimation {
+        SpringAnimation::new(SpringConfig::new(340., 33., 1.))
+            .with_epsilon(0.0025)
+            .playback(
+                if self.settings.reduce_motion || !self.settings.animations {
+                    SpringPlayback::Completed
+                } else {
+                    SpringPlayback::Running
+                },
+            )
+    }
     fn displayed_profile(&self) -> &Profile {
         &self.history.current
     }
@@ -491,6 +537,22 @@ impl CapselleUi {
             self.cancel_recording();
             cx.notify();
         }
+    }
+
+    fn set_category(&mut self, category: Category, window: &mut Window, cx: &mut Context<Self>) {
+        if self.category == category {
+            return;
+        }
+        self.category_direction = if category.index() >= self.category.index() {
+            1.
+        } else {
+            -1.
+        };
+        self.category = category;
+        self.category_revision += 1;
+        self.focus.focus(window, cx);
+        self.cancel_recording();
+        cx.notify();
     }
 
     fn save_settings(&mut self) {
@@ -1277,59 +1339,116 @@ impl CapselleUi {
 
     fn button(
         &self,
-        id: impl Into<gpui::ElementId>,
+        id: &'static str,
         label: impl Into<SharedString>,
         tone: ButtonTone,
         action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + Copy + 'static,
         cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
+    ) -> impl IntoElement {
+        self.button_with_tab_stop(
+            id,
+            label.into(),
+            tone,
+            action,
+            self.confirmation.is_none(),
+            cx,
+        )
+    }
+
+    fn dialog_button(
+        &self,
+        id: &'static str,
+        label: impl Into<SharedString>,
+        tone: ButtonTone,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + Copy + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        self.button_with_tab_stop(id, label.into(), tone, action, true, cx)
+    }
+
+    fn button_with_tab_stop(
+        &self,
+        id: &'static str,
+        label: SharedString,
+        tone: ButtonTone,
+        action: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + Copy + 'static,
+        tab_stop: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let p = self.palette();
-        let label = label.into();
+        let hover_id: SharedString = id.into();
+        let hovered = self.is_hovered(id);
         let (background, foreground) = match tone {
             ButtonTone::Primary => (rgb(p.accent), p.accent_text),
             ButtonTone::Selected => (rgba(p.accent_soft), p.accent_ink),
             ButtonTone::Normal => (rgba(p.surface_alt), p.text),
             ButtonTone::Destructive => (rgba(p.surface_alt), p.danger),
         };
+        let base_bg = rgba(match tone {
+            ButtonTone::Primary => rgba_from_rgb(p.accent, 255),
+            ButtonTone::Selected => p.accent_soft,
+            ButtonTone::Normal | ButtonTone::Destructive => p.surface_alt,
+        });
+        let hover_bg = match tone {
+            ButtonTone::Primary => blend(
+                rgba_from_rgb(p.accent, 255),
+                rgba_from_rgb(p.accent_ink, 255),
+                0.12,
+            ),
+            ButtonTone::Selected => rgba(p.accent_soft),
+            ButtonTone::Normal | ButtonTone::Destructive => rgba(p.hover),
+        };
+        let base_border = rgba(p.border);
+        let hover_border = match tone {
+            ButtonTone::Primary | ButtonTone::Selected => rgb(p.accent),
+            ButtonTone::Normal | ButtonTone::Destructive => rgba(p.border),
+        };
         div()
             .id(id)
             .role(Role::Button)
             .aria_label(label.clone())
             .focusable()
-            .tab_stop(self.confirmation.is_none())
+            .tab_stop(tab_stop)
             .px_3()
             .h(px(32.))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(4.))
+            .rounded(px(8.))
             .border_1()
             .border_color(rgba(p.border))
             .text_sm()
             .flex_shrink_0()
             .bg(background)
             .text_color(rgb(foreground))
+            .when(matches!(tone, ButtonTone::Primary), |s| {
+                s.shadow(elevated_shadow(p))
+            })
             .cursor_pointer()
-            .hover(move |s| match tone {
+            .active(move |s| match tone {
                 ButtonTone::Primary => s
                     .bg(blend(
                         rgba_from_rgb(p.accent, 255),
                         rgba_from_rgb(p.accent_ink, 255),
-                        0.12,
+                        0.2,
                     ))
-                    .border_color(rgb(p.accent)),
-                ButtonTone::Selected => s.bg(rgba(p.accent_soft)).border_color(rgb(p.accent)),
-                _ => s.bg(rgba(p.hover)),
+                    .shadow_none(),
+                _ => s
+                    .bg(rgba(p.accent_soft))
+                    .border_color(rgb(p.accent_ink))
+                    .shadow_none(),
             })
-            .active(move |s| match tone {
-                ButtonTone::Primary => s.bg(blend(
-                    rgba_from_rgb(p.accent, 255),
-                    rgba_from_rgb(p.accent_ink, 255),
-                    0.2,
-                )),
-                _ => s.bg(rgba(p.accent_soft)).border_color(rgb(p.accent_ink)),
+            .focus_visible(move |s| {
+                let s = s.shadow(focus_ring(p));
+                if matches!(tone, ButtonTone::Primary) {
+                    s.border_color(rgb(p.accent_text))
+                } else {
+                    s.border_color(rgb(p.accent))
+                }
             })
-            .focus_visible(move |s| s.border_color(rgb(p.accent)))
+            .on_hover(cx.listener(move |view, hovered, _, cx| {
+                view.set_hovered(hover_id.clone(), *hovered, cx);
+            }))
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.focus.focus(window, cx);
                 action(view, window, cx);
@@ -1343,6 +1462,18 @@ impl CapselleUi {
                     cx.stop_propagation();
                 }
             }))
+            .with_spring(
+                format!("{id}-hover"),
+                self.focus_spring()
+                    .to(if hovered { 1.0f32 } else { 0.0f32 }),
+                move |s, progress| {
+                    s.bg(mix(base_bg, hover_bg, progress)).border_color(mix(
+                        base_border,
+                        hover_border,
+                        progress,
+                    ))
+                },
+            )
             .child(label)
     }
 
@@ -1358,6 +1489,8 @@ impl CapselleUi {
         F: Fn(&mut Self, &mut Context<Self>) + Copy + 'static,
     {
         let p = self.palette();
+        let hover_id: SharedString = id.into();
+        let hovered = self.is_hovered(id);
         div()
             .id(id)
             .role(Role::Switch)
@@ -1378,8 +1511,10 @@ impl CapselleUi {
             .justify_between()
             .gap_4()
             .cursor_pointer()
-            .hover(move |s| s.bg(rgba(p.hover)))
             .focus_visible(move |s| s.bg(rgba(p.accent_soft)))
+            .on_hover(cx.listener(move |view, hovered, _, cx| {
+                view.set_hovered(hover_id.clone(), *hovered, cx);
+            }))
             .on_click(cx.listener(move |view, _, _, cx| {
                 action(view, cx);
                 cx.notify();
@@ -1391,6 +1526,12 @@ impl CapselleUi {
                     cx.notify();
                 }
             }))
+            .with_spring(
+                format!("{id}-hover"),
+                self.focus_spring()
+                    .to(if hovered { 1.0f32 } else { 0.0f32 }),
+                move |s, progress| s.bg(blend(0, p.hover, progress)),
+            )
             .child(div().flex_1().min_w(px(0.)).text_sm().child(label))
             .child(
                 div()
@@ -1400,6 +1541,8 @@ impl CapselleUi {
                     .h(px(20.))
                     .flex_shrink_0()
                     .rounded_full()
+                    .border_1()
+                    .border_color(rgba(if p.dark { 0xFFFFFF1A } else { 0x2424331F }))
                     .child(
                         div()
                             .id(format!("{id}-thumb"))
@@ -1408,10 +1551,16 @@ impl CapselleUi {
                             .size(px(14.))
                             .rounded_full()
                             .bg(rgb(0xFFFFFF))
+                            .shadow(elevated_shadow(p))
                             .with_spring(
                                 format!("{id}-thumb-position"),
-                                self.spring().to(px(if on { 23. } else { 3. })),
-                                |s, x| s.left(x),
+                                self.spring().to(if on { 1.0f32 } else { 0.0f32 }),
+                                |s, progress| {
+                                    // Stretch around the moving center, returning to a circle at rest.
+                                    let t = progress.clamp(0., 1.);
+                                    let stretch = 16. * t * (1. - t);
+                                    s.left(px(3. + 20. * t - stretch / 2.)).w(px(14. + stretch))
+                                },
                             ),
                     )
                     .with_spring(
@@ -1432,83 +1581,118 @@ impl CapselleUi {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let p = self.palette();
-        let mut group = div()
+        let target = choices
+            .iter()
+            .position(|&(key, _)| key == value)
+            .unwrap_or(0);
+        let bounds = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let measured = bounds.clone();
+        let group = div()
+            .on_children_prepainted(move |children, _, _| {
+                *measured.borrow_mut() = children;
+            })
             .id(id)
             .relative()
             .flex()
             .flex_shrink_0()
             .p(px(3.))
             .h(px(34.))
-            .rounded(px(6.))
-            .bg(rgba(p.surface_alt));
+            .rounded(px(8.))
+            .bg(rgba(p.surface_alt))
+            .shadow(vec![
+                gpui::BoxShadow::new(
+                    px(0.),
+                    px(1.),
+                    rgba(if p.dark { 0x00000059 } else { 0x24243312 }).into(),
+                )
+                .blur_radius(px(1.))
+                .inset(),
+            ]);
+        let mut options = Vec::with_capacity(choices.len());
         for (index, &(key, label)) in choices.iter().enumerate() {
-            let selected = key == value;
-            group = group.child(
-                div()
-                    .id(format!("{id}-{key}"))
-                    .role(Role::RadioButton)
-                    .aria_label(tr(self.language, label))
-                    .aria_selected(key == value)
-                    .tab_stop(enabled && self.confirmation.is_none())
-                    .h(px(28.))
-                    .px_3()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(index == 0, |style| style.rounded_l(px(4.)))
-                    .when(index + 1 == choices.len(), |style| style.rounded_r(px(4.)))
-                    .text_xs()
-                    .font_weight(if selected {
-                        gpui::FontWeight::SEMIBOLD
-                    } else {
-                        gpui::FontWeight::NORMAL
-                    })
-                    .text_color(rgb(if selected { p.accent_text } else { p.muted }))
-                    .bg(if selected {
-                        rgb(p.accent)
-                    } else {
-                        rgba(p.surface)
-                    })
-                    .hover(move |style| {
-                        if selected {
-                            style
-                        } else {
-                            style.bg(rgba(p.hover)).text_color(rgb(p.text))
-                        }
-                    })
-                    .when(enabled, |s| {
-                        s.focusable()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |view, _, _, cx| {
+            let option_id = format!("{id}-{key}");
+            let hover_id: SharedString = option_id.clone().into();
+            let hovered = self.is_hovered(&option_id);
+            let button = div()
+                .id(option_id)
+                .role(Role::RadioButton)
+                .aria_label(tr(self.language, label))
+                .aria_selected(key == value)
+                .tab_stop(enabled && self.confirmation.is_none())
+                .h(px(28.))
+                .px_3()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(index == 0, |style| style.rounded_l(px(6.)))
+                .when(index + 1 == choices.len(), |style| style.rounded_r(px(6.)))
+                .text_xs()
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .when(enabled, |s| {
+                    s.focusable()
+                        .focus_visible(move |style| style.shadow(focus_ring(p)))
+                        .cursor_pointer()
+                        .on_hover(cx.listener(move |view, hovered, _, cx| {
+                            view.set_hovered(hover_id.clone(), *hovered, cx);
+                        }))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            action(view, key, cx);
+                            cx.notify();
+                        }))
+                        .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
                                 action(view, key, cx);
+                                cx.stop_propagation();
                                 cx.notify();
-                            }))
-                            .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
-                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                    action(view, key, cx);
-                                    cx.stop_propagation();
-                                    cx.notify();
-                                }
-                            }))
-                    })
-                    .with_spring(
-                        format!("{id}-{key}-selection"),
-                        self.spring().to(if selected { 1. } else { 0. }),
-                        move |style, progress| {
-                            style
-                                .bg(blend(p.surface, rgba_from_rgb(p.accent, 255), progress))
-                                .text_color(blend(
-                                    rgba_from_rgb(p.muted, 255),
-                                    rgba_from_rgb(p.accent_text, 255),
-                                    progress,
-                                ))
-                        },
-                    )
-                    .child(tr(self.language, label)),
-            );
+                            }
+                        }))
+                });
+            options.push((button, tr(self.language, label), hovered));
         }
-        group
+        group.with_spring(
+            format!("{id}-position"),
+            self.focus_spring().to(target as f32),
+            move |group, position| {
+                let position = position.clamp(0., (choices.len() - 1) as f32);
+                let background = gpui::canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        let children = bounds.borrow();
+                        // The absolute canvas is first. Interpolate the measured buttons
+                        // so translated labels keep their natural widths.
+                        let buttons = &children[1..];
+                        let mut track = buttons[0];
+                        track.size.width = buttons[buttons.len() - 1].right() - track.left();
+                        window.paint_quad(gpui::fill(track, rgba(p.surface)).corner_radii(px(6.)));
+                        let from = buttons[position.floor() as usize];
+                        let to = buttons[position.ceil() as usize];
+                        let t = position.fract();
+                        let mut slider = from;
+                        slider.origin.x += (to.origin.x - from.origin.x) * t;
+                        slider.size.width += (to.size.width - from.size.width) * t;
+                        window.paint_quad(gpui::fill(slider, rgb(p.accent)).corner_radii(px(6.)));
+                    },
+                )
+                .absolute()
+                .inset_0();
+                group
+                    .child(background)
+                    .children(options.into_iter().enumerate().map(
+                        move |(index, (button, label, hovered))| {
+                            let distance = (position - index as f32).abs();
+                            let normal = if hovered { p.text } else { p.muted };
+                            button
+                                .text_color(blend(
+                                    rgba_from_rgb(normal, 255),
+                                    rgba_from_rgb(p.accent_text, 255),
+                                    (1. - distance).clamp(0., 1.),
+                                ))
+                                .child(label)
+                        },
+                    ))
+            },
+        )
     }
 
     fn language_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1518,41 +1702,78 @@ impl CapselleUi {
             .position(|language| *language == self.language)
             .unwrap_or(0);
         let expanded = self.language_menu.is_some();
+        let menu_height = 40. + 34. * LANGUAGES.len() as f32 + 10.;
+        let button_hover_id: SharedString = "language-picker-button".into();
+        let button_hovered = self.is_hovered("language-picker-button");
         let mut menu = div().p_1().flex().flex_col();
-        if expanded {
-            for (index, &language) in LANGUAGES.iter().enumerate() {
-                let label = language_label(language, self.system_language);
-                menu = menu.child(
-                    div()
-                        .id(("language-option", index))
-                        .role(Role::ListBoxOption)
-                        .aria_label(label)
-                        .aria_selected(index == current)
-                        .min_h(px(34.))
-                        .py_1()
-                        .px_3()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .rounded(px(4.))
-                        .text_sm()
-                        .bg(rgba(if self.language_menu == Some(index) {
-                            p.accent_soft
-                        } else {
-                            0
-                        }))
-                        .hover(move |s| s.bg(rgba(p.hover)))
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.set_language(language);
-                            cx.stop_propagation();
-                            cx.notify();
-                        }))
-                        .child(div().flex_1().min_w(px(0.)).child(label))
-                        .child(if index == current { "✓" } else { "" }),
-                );
+        for (index, &language) in LANGUAGES.iter().enumerate() {
+            let label = language_label(language, self.system_language);
+            let option_id = format!("language-option-{index}");
+            let hover_id: SharedString = option_id.clone().into();
+            let hovered = self.is_hovered(&option_id);
+            let selected = index == current;
+            let mut option = div()
+                .id(option_id)
+                .role(Role::ListBoxOption)
+                .aria_label(label)
+                .aria_selected(selected)
+                .min_h(px(34.))
+                .py_1()
+                .px_3()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .rounded(px(6.))
+                .text_sm();
+            if expanded {
+                option = option
+                    .cursor_pointer()
+                    .on_hover(cx.listener(move |view, hovered, _, cx| {
+                        view.set_hovered(hover_id.clone(), *hovered, cx);
+                    }))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.set_language(language);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }));
             }
+            menu = menu.child(
+                option
+                    .with_spring(
+                        format!("language-option-{index}-state"),
+                        self.focus_spring().to(if selected {
+                            1.0f32
+                        } else if expanded && hovered {
+                            0.5f32
+                        } else {
+                            0.0f32
+                        }),
+                        move |style, progress| {
+                            let t = progress.clamp(0., 1.);
+                            let (background, foreground) = if t >= 0.995 {
+                                (rgba(p.accent_soft), rgba(rgba_from_rgb(p.accent_ink, 255)))
+                            } else if t <= 0.005 {
+                                (rgba(0), rgba(rgba_from_rgb(p.text, 255)))
+                            } else if t <= 0.5 {
+                                (blend(0, p.hover, t * 2.), rgba(rgba_from_rgb(p.text, 255)))
+                            } else {
+                                let k = (t - 0.5) * 2.;
+                                (
+                                    blend(p.hover, p.accent_soft, k),
+                                    blend(
+                                        rgba_from_rgb(p.text, 255),
+                                        rgba_from_rgb(p.accent_ink, 255),
+                                        k,
+                                    ),
+                                )
+                            };
+                            style.bg(background).text_color(foreground)
+                        },
+                    )
+                    .child(div().flex_1().min_w(px(0.)).child(label))
+                    .child(if selected { "✓" } else { "" }),
+            );
         }
         div()
             .id("language-picker")
@@ -1569,7 +1790,6 @@ impl CapselleUi {
                         .top_0()
                         .left_0()
                         .w_full()
-                        .occlude()
                         .overflow_hidden()
                         .on_mouse_down_out(cx.listener(|view, _, _, cx| {
                             if view.language_menu.take().is_some() {
@@ -1584,20 +1804,25 @@ impl CapselleUi {
                                 .aria_expanded(expanded)
                                 .focusable()
                                 .tab_stop(self.confirmation.is_none())
+                                .occlude()
                                 .h(px(34.))
                                 .px_3()
                                 .flex()
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
-                                .rounded(px(4.))
+                                .rounded(px(8.))
                                 .border_1()
                                 .border_color(rgba(p.border))
                                 .bg(rgba(p.surface_alt))
                                 .text_sm()
                                 .cursor_pointer()
-                                .hover(move |s| s.border_color(rgb(p.accent)))
-                                .focus_visible(move |s| s.border_color(rgb(p.accent)))
+                                .focus_visible(move |s| {
+                                    s.border_color(rgb(p.accent)).shadow(focus_ring(p))
+                                })
+                                .on_hover(cx.listener(move |view, hovered, _, cx| {
+                                    view.set_hovered(button_hover_id.clone(), *hovered, cx);
+                                }))
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     view.language_menu =
                                         if expanded { None } else { Some(current) };
@@ -1617,35 +1842,45 @@ impl CapselleUi {
                                         }
                                     },
                                 ))
+                                .with_spring(
+                                    "language-picker-button-hover",
+                                    self.focus_spring().to(if button_hovered {
+                                        1.0f32
+                                    } else {
+                                        0.0f32
+                                    }),
+                                    move |s, progress| {
+                                        s.border_color(mix(rgba(p.border), rgb(p.accent), progress))
+                                    },
+                                )
                                 .child(language_label(self.language, self.system_language))
                                 .child(icon("\u{E70D}", 11.)),
                         )
-                        .when(expanded, |s| {
-                            s.child(
-                                surface(p)
-                                    .id("language-options")
-                                    .role(Role::ListBox)
-                                    .aria_label(self.tr("语言"))
-                                    .absolute()
-                                    .top(px(40.))
-                                    .w_full()
-                                    .child(menu)
-                                    .with_animation(
-                                        "language-options-enter",
-                                        Animation::new(Duration::from_millis(150))
-                                            .with_easing(pane_ease),
-                                        |style, progress| {
-                                            style
-                                                .top(px(40. + 5. * (1. - progress)))
-                                                .opacity(progress)
-                                        },
-                                    ),
-                            )
-                        })
+                        .child(
+                            surface(p)
+                                .id("language-options")
+                                .role(Role::ListBox)
+                                .aria_label(self.tr("语言"))
+                                .rounded(px(12.))
+                                .absolute()
+                                .top(px(40.))
+                                .w_full()
+                                .when(expanded, |s| s.occlude())
+                                .child(menu)
+                                .with_spring(
+                                    "language-options-visibility",
+                                    self.focus_spring()
+                                        .to(if expanded { 1.0f32 } else { 0.0f32 }),
+                                    |style, progress| {
+                                        let t = progress.clamp(0., 1.);
+                                        style.opacity(t).top(px(40. + 4. * (1. - t)))
+                                    },
+                                ),
+                        )
                         .with_spring(
                             "language-reveal",
-                            self.spring().with_epsilon(0.15).to(if expanded {
-                                40. + 34. * LANGUAGES.len() as f32 + 10.
+                            self.focus_spring().with_epsilon(0.15).to(if expanded {
+                                menu_height
                             } else {
                                 34.0
                             }),
@@ -1658,6 +1893,8 @@ impl CapselleUi {
 
     fn close_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
+        let hover_id: SharedString = "window-close".into();
+        let hovered = self.is_hovered("window-close");
         div()
             .id("window-close")
             .role(Role::Button)
@@ -1669,13 +1906,15 @@ impl CapselleUi {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(8.))
+            .rounded(px(9.))
             .text_size(px(21.))
             .text_color(rgb(p.muted))
             .cursor_pointer()
-            .focus_visible(move |style| style.bg(rgba(p.accent_soft)))
-            .hover(|style| style.bg(rgb(0xC42B3C)).text_color(rgb(0xFFFFFF)))
+            .focus_visible(move |style| style.bg(rgba(p.accent_soft)).shadow(focus_ring(p)))
             .active(|style| style.bg(rgb(0xA32131)))
+            .on_hover(cx.listener(move |view, hovered, _, cx| {
+                view.set_hovered(hover_id.clone(), *hovered, cx);
+            }))
             .on_click(cx.listener(|view, _, window, cx| {
                 view.focus.focus(window, cx);
                 view.close_window(cx);
@@ -1687,6 +1926,18 @@ impl CapselleUi {
                     cx.stop_propagation();
                 }
             }))
+            .with_spring(
+                "window-close-hover",
+                self.focus_spring()
+                    .to(if hovered { 1.0f32 } else { 0.0f32 }),
+                move |style, progress| {
+                    style.bg(blend(0, 0xC42B3CFF, progress)).text_color(blend(
+                        rgba_from_rgb(p.muted, 255),
+                        0xFFFFFFFF,
+                        progress,
+                    ))
+                },
+            )
             .child(icon("\u{E8BB}", 13.))
     }
 
@@ -1704,7 +1955,7 @@ impl CapselleUi {
                     .left_0()
                     .right_0()
                     .h(px(40.))
-                    .rounded(px(4.))
+                    .rounded(px(10.))
                     .bg(rgba(p.accent_soft))
                     .child(
                         div()
@@ -1718,7 +1969,7 @@ impl CapselleUi {
                     )
                     .with_spring(
                         "navigation-highlight",
-                        self.spring()
+                        self.focus_spring()
                             .with_epsilon(0.15)
                             .to(px(self.page.index() as f32 * 44.)),
                         |s, y| s.top(y),
@@ -1726,9 +1977,12 @@ impl CapselleUi {
             );
         for page in [Page::Home, Page::Keys, Page::Settings] {
             let selected = page == self.page;
+            let option_id = format!("nav-{}", page.index());
+            let hover_id: SharedString = option_id.clone().into();
+            let hovered = self.is_hovered(&option_id);
             nav = nav.child(
                 div()
-                    .id(format!("nav-{}", page.index()))
+                    .id(option_id)
                     .role(Role::Button)
                     .aria_label(page.label(self.language))
                     .aria_selected(selected)
@@ -1740,22 +1994,12 @@ impl CapselleUi {
                     .items_center()
                     .gap_3()
                     .px_3()
-                    .rounded(px(4.))
+                    .rounded(px(10.))
                     .cursor_pointer()
                     .text_sm()
-                    .text_color(rgb(if selected { p.accent_ink } else { p.muted }))
-                    .hover(move |s| {
-                        s.bg(if selected {
-                            rgba(p.accent_soft)
-                        } else {
-                            rgba(p.hover)
-                        })
-                        .text_color(rgb(if selected {
-                            p.accent_ink
-                        } else {
-                            p.muted
-                        }))
-                    })
+                    .on_hover(cx.listener(move |view, hovered, _, cx| {
+                        view.set_hovered(hover_id.clone(), *hovered, cx);
+                    }))
                     .on_click(cx.listener(move |view, _, _, cx| view.navigate(page, cx)))
                     .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
                         if matches!(event.keystroke.key.as_str(), "enter" | "space") {
@@ -1763,7 +2007,48 @@ impl CapselleUi {
                             cx.stop_propagation();
                         }
                     }))
-                    .focus_visible(move |s| s.bg(rgba(p.accent_soft)))
+                    .border_1()
+                    .border_color(rgba(0))
+                    .focus_visible(move |s| s.border_color(rgb(p.accent)).shadow(focus_ring(p)))
+                    .with_spring(
+                        format!("nav-{}-selection", page.index()),
+                        self.focus_spring().to(if selected {
+                            1.0f32
+                        } else if hovered {
+                            0.5f32
+                        } else {
+                            0.0f32
+                        }),
+                        move |style, progress| {
+                            let t = progress.clamp(0., 1.);
+                            let (ink, fill) = if t >= 0.995 {
+                                (rgba(rgba_from_rgb(p.accent_ink, 255)), rgba(0))
+                            } else if t <= 0.005 {
+                                (rgba(rgba_from_rgb(p.muted, 255)), rgba(0))
+                            } else if t <= 0.5 {
+                                let k = t * 2.;
+                                (
+                                    blend(
+                                        rgba_from_rgb(p.muted, 255),
+                                        rgba_from_rgb(p.text, 255),
+                                        k,
+                                    ),
+                                    blend(0, p.hover, k),
+                                )
+                            } else {
+                                let k = (t - 0.5) * 2.;
+                                (
+                                    blend(
+                                        rgba_from_rgb(p.text, 255),
+                                        rgba_from_rgb(p.accent_ink, 255),
+                                        k,
+                                    ),
+                                    blend(p.hover, 0, k),
+                                )
+                            };
+                            style.text_color(ink).bg(fill)
+                        },
+                    )
                     .child(icon(page.icon(), 17.))
                     .child(page.label(self.language)),
             );
@@ -1799,15 +2084,23 @@ impl CapselleUi {
             )
             .child(nav)
             .child(div().flex_1())
-            .child(self.mapping_status())
+            .when(self.page != Page::Home, |s| s.child(self.mapping_status()))
     }
 
     fn mapping_status(&self) -> impl IntoElement {
         let p = self.palette();
-        let (message, color) = match &self.agent {
-            Some(status) if status.paused => (self.tr("映射已暂停"), p.muted),
-            Some(status) if status.running => (self.tr("映射运行中"), p.success),
-            _ => (self.tr("后台未连接"), p.danger),
+        let (message, color, neutral) = match &self.agent {
+            Some(status) if status.paused => (self.tr("映射已暂停"), p.muted, true),
+            Some(status) if status.running => (self.tr("映射运行中"), p.success, false),
+            _ => (self.tr("后台未连接"), p.danger, false),
+        };
+        let (fill, edge) = if neutral {
+            (rgba(p.surface_alt), rgba(p.border))
+        } else {
+            (
+                rgba(rgba_from_rgb(color, 0x1A)),
+                rgba(rgba_from_rgb(color, 0x45)),
+            )
         };
         div()
             .flex()
@@ -1815,13 +2108,24 @@ impl CapselleUi {
             .gap_2()
             .px_3()
             .py_2()
-            .rounded(px(4.))
-            .bg(rgba(p.surface_alt))
-            .child(div().size(px(8.)).rounded_full().bg(rgb(color)))
+            .rounded(px(9.))
+            .border_1()
+            .border_color(edge)
+            .bg(fill)
+            .child(
+                div()
+                    .size(px(8.))
+                    .rounded_full()
+                    .bg(rgba(rgba_from_rgb(color, 0x38)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(div().size(px(4.)).rounded_full().bg(rgb(color))),
+            )
             .child(
                 div()
                     .text_size(px(13.))
-                    .text_color(rgb(p.text))
+                    .text_color(rgb(if neutral { p.muted } else { color }))
                     .child(message),
             )
     }
@@ -1829,57 +2133,43 @@ impl CapselleUi {
     fn home(&self, wide: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette();
         let profile = &self.profile;
-        let mut overview = div().flex().flex_col().gap_5();
-        if self.agent.as_ref().is_none_or(|s| s.paused) {
-            let paused = self.agent.is_some();
-            let state_color = if paused { p.muted } else { p.danger };
-            overview = overview.child(
-                surface(p)
-                    .px_4()
-                    .py_3()
-                    .flex()
-                    .items_center()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .text_sm()
-                            .text_color(rgb(state_color))
-                            .child(div().size(px(8.)).rounded_full().bg(rgb(state_color)))
-                            .child(if paused {
-                                self.tr("键位映射已暂停").to_string()
-                            } else {
-                                self.tr("无法连接键位映射服务").into()
-                            }),
-                    )
-                    .child(self.button(
-                        "resume-mapping",
-                        if paused {
-                            self.tr("恢复映射")
-                        } else {
-                            self.tr("重新连接")
-                        },
-                        ButtonTone::Primary,
-                        move |view, _, cx| {
-                            if paused {
-                                view.update_agent(Request::Resume);
-                                cx.notify();
-                            } else {
-                                view.retry_agent(cx);
-                            }
-                        },
-                        cx,
-                    )),
-            );
-        }
+        let running = self.agent.as_ref().is_some_and(|status| status.running);
+        let paused = self.agent.as_ref().is_some_and(|status| status.paused);
+        let active = running && !paused;
+        let toggle = self.button(
+            "toggle-mapping",
+            if !running {
+                self.tr("重新连接")
+            } else if paused {
+                self.tr("恢复映射")
+            } else {
+                self.tr("暂停映射")
+            },
+            if active {
+                ButtonTone::Normal
+            } else {
+                ButtonTone::Primary
+            },
+            move |view, _, cx| {
+                if !running {
+                    view.retry_agent(cx);
+                } else {
+                    match set_mapping_paused(!paused) {
+                        Ok(status) => {
+                            view.agent = Some(status);
+                            view.notice = String::new();
+                        }
+                        Err(error) => view.notice = error,
+                    }
+                    cx.notify();
+                }
+            },
+            cx,
+        );
         let summary = div()
             .flex()
             .items_center()
-            .gap_4()
-            .pb_1()
+            .gap_3()
             .child(
                 div()
                     .flex_1()
@@ -1901,14 +2191,20 @@ impl CapselleUi {
                             .child(profile_display_name(profile, &self.profiles, self.language)),
                     ),
             )
+            .child(self.mapping_status())
+            .child(toggle)
             .child(self.button(
                 "home-edit",
                 self.tr("编辑键位"),
-                ButtonTone::Primary,
+                if active {
+                    ButtonTone::Primary
+                } else {
+                    ButtonTone::Normal
+                },
                 |view, _, cx| view.navigate(Page::Keys, cx),
                 cx,
             ));
-        let mut pads = div().flex().gap_4().when(!wide, |style| style.flex_col());
+        let mut pads = div().flex().items_center();
         let caps_key = chord_label(&profile.caps.trigger(), self.language);
         for (group, title) in [
             ("cursor", self.tr("移动光标")),
@@ -1916,22 +2212,49 @@ impl CapselleUi {
         ] {
             let keys = ["up", "left", "down", "right"]
                 .map(|dir| action_key(profile, &format!("{group}.{dir}"), self.language));
+            if group == "selection" {
+                pads = pads.child(
+                    div()
+                        .w(px(1.))
+                        .h(px(128.))
+                        .flex()
+                        .flex_col()
+                        .child(div().w_full().h(px(64.)).bg(linear_gradient(
+                            180.,
+                            linear_color_stop(rgba(rgba_with_alpha(p.border, 0)), 0.),
+                            linear_color_stop(rgba(p.border), 1.),
+                        )))
+                        .child(div().w_full().h(px(64.)).bg(linear_gradient(
+                            180.,
+                            linear_color_stop(rgba(p.border), 0.),
+                            linear_color_stop(rgba(rgba_with_alpha(p.border, 0)), 1.),
+                        ))),
+                );
+            }
             pads = pads.child(
-                surface(p)
+                div()
                     .flex_1()
                     .min_w(px(0.))
-                    .p_5()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(section_title(title, p))
-                            .child(modifier_hint(self.tr("按住"), caps_key.clone(), p)),
-                    )
-                    .child(keypad(keys, p)),
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(section_title(title, p))
+                    .child(keypad(keys, p, wide)),
             );
         }
+        let overview = surface(p)
+            .flex()
+            .flex_col()
+            .gap_4()
+            .p_4()
+            .child(summary)
+            .child(div().h(px(1.)).bg(rgba(p.border)))
+            .child(
+                div()
+                    .self_center()
+                    .child(modifier_hint(self.tr("按住"), caps_key, p)),
+            )
+            .child(pads);
         let mut rows = surface(p);
         for (index, (label, id)) in [
             (self.tr("行首"), "cursor.line.start"),
@@ -1948,10 +2271,25 @@ impl CapselleUi {
                 .unwrap_or_else(|| self.tr("未设置").into());
             rows = rows.child(info_row(label, &shortcut, p, index > 0));
         }
-        overview
-            .child(summary)
-            .child(pads)
-            .child(group(self.tr("常用操作"), rows, p))
+        let section = |content: gpui::Div, order: u64| {
+            let delay = order * 45;
+            content.relative().with_animation(
+                format!("home-section-{}-{order}", self.page_revision),
+                Animation::new(Duration::from_millis(220 + delay)),
+                move |style, progress| {
+                    let elapsed = progress * (220 + delay) as f32;
+                    let t = pane_ease((elapsed - delay as f32) / 220.);
+                    style.top(px(9. * (1. - t))).opacity(t)
+                },
+            )
+        };
+        let actions = group(self.tr("常用操作"), rows, p);
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(section(overview, 0))
+            .child(section(actions, 1))
     }
 
     fn profile_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1976,11 +2314,11 @@ impl CapselleUi {
                     .right(px(4.))
                     .top(px(4.))
                     .h(px(38.))
-                    .rounded_md()
+                    .rounded(px(7.))
                     .bg(rgba(p.accent_soft))
                     .with_spring(
                         "profile-keyboard-highlight-position",
-                        self.spring()
+                        self.focus_spring()
                             .with_epsilon(0.15)
                             .to(px(highlighted_profile as f32 * 38.)),
                         |style, offset| style.top(px(4.) + offset),
@@ -1989,16 +2327,19 @@ impl CapselleUi {
         for (index, profile) in self.profiles.iter().enumerate() {
             let id = profile.id.clone();
             let chosen = self.profile.id == id;
+            let option_id = format!("profile-option-{index}");
+            let hover_id: SharedString = option_id.clone().into();
+            let hovered = self.is_hovered(&option_id);
             menu = menu.child(
                 div()
-                    .id(format!("profile-option-{index}"))
+                    .id(option_id)
                     .role(Role::ListBoxOption)
                     .aria_label(profile.name.clone())
                     .aria_selected(chosen)
                     .h(px(38.))
                     .flex_shrink_0()
                     .px_3()
-                    .rounded_md()
+                    .rounded(px(7.))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -2006,12 +2347,20 @@ impl CapselleUi {
                     .text_sm()
                     .bg(rgba(0))
                     .cursor_pointer()
-                    .hover(move |s| s.bg(rgba(p.hover)))
+                    .on_hover(cx.listener(move |view, hovered, _, cx| {
+                        view.set_hovered(hover_id.clone(), *hovered, cx);
+                    }))
                     .on_click(cx.listener(move |view, _, _, cx| {
                         view.choose_profile(&id);
                         cx.stop_propagation();
                         cx.notify();
                     }))
+                    .with_spring(
+                        format!("profile-option-{index}-hover"),
+                        self.focus_spring()
+                            .to(if hovered { 1.0f32 } else { 0.0f32 }),
+                        move |style, progress| style.bg(blend(0, p.hover, progress)),
+                    )
                     .child(div().flex_1().truncate().child(profile_display_name(
                         profile,
                         &self.profiles,
@@ -2022,9 +2371,11 @@ impl CapselleUi {
                             .text_color(rgb(p.accent_ink))
                             .with_spring(
                                 format!("profile-selection-check-{}", profile.id),
-                                self.spring()
-                                    .with_epsilon(0.15)
-                                    .to(if chosen { 1. } else { 0. }),
+                                self.focus_spring().with_epsilon(0.15).to(if chosen {
+                                    1.
+                                } else {
+                                    0.
+                                }),
                                 |style, opacity| {
                                     style.opacity(opacity).left(px(4. * (1. - opacity)))
                                 },
@@ -2033,6 +2384,8 @@ impl CapselleUi {
                     ),
             );
         }
+        let button_hover_id: SharedString = "profile-picker-button".into();
+        let button_hovered = self.is_hovered("profile-picker-button");
         div()
             .id("profile-picker")
             .relative()
@@ -2068,7 +2421,7 @@ impl CapselleUi {
                                 .tab_stop(self.confirmation.is_none())
                                 .h(px(38.))
                                 .px_3()
-                                .rounded(px(4.))
+                                .rounded(px(8.))
                                 .border_1()
                                 .border_color(rgba(p.border))
                                 .bg(rgba(p.surface))
@@ -2078,8 +2431,12 @@ impl CapselleUi {
                                 .gap_3()
                                 .text_sm()
                                 .cursor_pointer()
-                                .hover(move |s| s.border_color(rgb(p.accent)))
-                                .focus_visible(move |s| s.border_color(rgb(p.accent)))
+                                .focus_visible(move |s| {
+                                    s.border_color(rgb(p.accent)).shadow(focus_ring(p))
+                                })
+                                .on_hover(cx.listener(move |view, hovered, _, cx| {
+                                    view.set_hovered(button_hover_id.clone(), *hovered, cx);
+                                }))
                                 .on_click(cx.listener(|view, _, window, cx| {
                                     view.refresh_profile_menu();
                                     view.profile_menu = !view.profile_menu;
@@ -2100,6 +2457,17 @@ impl CapselleUi {
                                         }
                                     },
                                 ))
+                                .with_spring(
+                                    "profile-picker-button-hover",
+                                    self.focus_spring().to(if button_hovered {
+                                        1.0f32
+                                    } else {
+                                        0.0f32
+                                    }),
+                                    move |s, progress| {
+                                        s.border_color(mix(rgba(p.border), rgb(p.accent), progress))
+                                    },
+                                )
                                 .child(div().flex_1().truncate().child(profile_display_name(
                                     &self.profile,
                                     &self.profiles,
@@ -2115,7 +2483,7 @@ impl CapselleUi {
                                 .left_0()
                                 .w_full()
                                 .overflow_hidden()
-                                .rounded_lg()
+                                .rounded(px(12.))
                                 .bg(rgba(p.surface))
                                 .when(self.profile_menu, |s| {
                                     s.border_1().border_color(rgba(p.border))
@@ -2131,11 +2499,13 @@ impl CapselleUi {
                         )
                         .with_spring(
                             "profile-reveal",
-                            self.spring().with_epsilon(0.15).to(if self.profile_menu {
-                                menu_height + 6.
-                            } else {
-                                0.0
-                            }),
+                            self.focus_spring()
+                                .with_epsilon(0.15)
+                                .to(if self.profile_menu {
+                                    menu_height + 6.
+                                } else {
+                                    0.0
+                                }),
                             |s, extra_height| s.h(px(38. + extra_height.max(0.))),
                         ),
                 )
@@ -2144,6 +2514,7 @@ impl CapselleUi {
     }
 
     fn editor_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette();
         let mut tabs = div().flex().flex_wrap().items_center().gap_1().py_3();
         for category in [
             Category::Cursor,
@@ -2152,21 +2523,116 @@ impl CapselleUi {
             Category::Window,
             Category::Custom,
         ] {
-            tabs = tabs.child(self.button(
-                format!("category-{}", category.as_str()),
-                category.label(self.language),
-                if self.category == category {
-                    ButtonTone::Selected
-                } else {
-                    ButtonTone::Normal
-                },
-                move |view, _, cx| {
-                    view.category = category;
-                    view.cancel_recording();
-                    cx.notify();
-                },
-                cx,
-            ));
+            let selected = self.category == category;
+            let option_id = format!("category-{}", category.as_str());
+            let hover_id: SharedString = option_id.clone().into();
+            let hovered = self.is_hovered(&option_id);
+            tabs = tabs.child(
+                div()
+                    .id(option_id)
+                    .role(Role::Button)
+                    .aria_label(category.label(self.language))
+                    .aria_selected(selected)
+                    .focusable()
+                    .tab_stop(self.confirmation.is_none())
+                    .px_3()
+                    .h(px(32.))
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgba(p.border))
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .cursor_pointer()
+                    .active(move |style| {
+                        if selected {
+                            style
+                        } else {
+                            style
+                                .bg(rgba(p.accent_soft))
+                                .border_color(rgb(p.accent_ink))
+                        }
+                    })
+                    .focus_visible(move |style| {
+                        style.border_color(rgb(p.accent)).shadow(focus_ring(p))
+                    })
+                    .on_hover(cx.listener(move |view, hovered, _, cx| {
+                        view.set_hovered(hover_id.clone(), *hovered, cx);
+                    }))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.set_category(category, window, cx);
+                    }))
+                    .on_key_down(cx.listener(move |view, event: &KeyDownEvent, window, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            view.set_category(category, window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .with_spring(
+                        format!("category-{}-selection", category.as_str()),
+                        self.focus_spring().to(if selected {
+                            1.0f32
+                        } else if hovered {
+                            0.5f32
+                        } else {
+                            0.0f32
+                        }),
+                        move |style, progress| {
+                            let t = progress.clamp(0., 1.);
+                            let (background, foreground, border) = if t >= 0.995 {
+                                (
+                                    rgba(p.accent_soft),
+                                    rgba(rgba_from_rgb(p.accent_ink, 255)),
+                                    if hovered {
+                                        rgba(rgba_from_rgb(p.accent, 255))
+                                    } else {
+                                        rgba(p.border)
+                                    },
+                                )
+                            } else if t <= 0.005 {
+                                (
+                                    rgba(p.surface_alt),
+                                    rgba(rgba_from_rgb(p.muted, 255)),
+                                    rgba(p.border),
+                                )
+                            } else if t <= 0.5 {
+                                let k = t * 2.;
+                                (
+                                    blend(p.surface_alt, p.hover, k),
+                                    blend(
+                                        rgba_from_rgb(p.muted, 255),
+                                        rgba_from_rgb(p.text, 255),
+                                        k,
+                                    ),
+                                    rgba(p.border),
+                                )
+                            } else {
+                                let k = (t - 0.5) * 2.;
+                                (
+                                    blend(p.hover, p.accent_soft, k),
+                                    blend(
+                                        rgba_from_rgb(p.text, 255),
+                                        rgba_from_rgb(p.accent_ink, 255),
+                                        k,
+                                    ),
+                                    if hovered {
+                                        blend(p.border, p.accent, k)
+                                    } else {
+                                        rgba(p.border)
+                                    },
+                                )
+                            };
+                            style
+                                .bg(background)
+                                .text_color(foreground)
+                                .border_color(border)
+                        },
+                    )
+                    .child(category.label(self.language)),
+            );
         }
         if self.category == Category::Custom {
             tabs = tabs.child(div().flex_1()).child(self.button(
@@ -2269,7 +2735,17 @@ impl CapselleUi {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .child(tools)
+            .child(
+                div()
+                    .rounded(px(14.))
+                    .border_1()
+                    .border_color(rgba(p.border))
+                    .bg(rgba(p.surface))
+                    .shadow(card_shadow(p))
+                    .px_3()
+                    .py_2()
+                    .child(tools),
+            )
             .child(tabs)
     }
 
@@ -2287,6 +2763,7 @@ impl CapselleUi {
             self.tr("键位修改尚未保存")
         };
         div()
+            .relative()
             .min_h(px(60.))
             .py_2()
             .flex_shrink_0()
@@ -2323,6 +2800,11 @@ impl CapselleUi {
                 },
                 cx,
             ))
+            .with_animation(
+                "draft-bar-enter",
+                Animation::new(Duration::from_millis(180)).with_easing(pane_ease),
+                |style, progress| style.top(px(6. * (1. - progress))).opacity(progress),
+            )
     }
 
     fn confirm(&self, kind: Confirmation, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2362,77 +2844,62 @@ impl CapselleUi {
                     .into_any_element(),
             ),
         };
-        let mut actions = div().flex().justify_end().gap_2().child(
-            self.button(
-                "cancel-confirmation",
-                self.tr("取消"),
-                ButtonTone::Normal,
+        let mut actions = div().flex().justify_end().gap_2().child(self.dialog_button(
+            "cancel-confirmation",
+            self.tr("取消"),
+            ButtonTone::Normal,
+            |view, _, cx| {
+                view.confirmation = None;
+                cx.notify();
+            },
+            cx,
+        ));
+        if matches!(kind, Confirmation::Rename(_)) {
+            actions = actions.child(self.dialog_button(
+                "confirm-rename",
+                self.tr("保存"),
+                ButtonTone::Primary,
+                Self::rename_current,
+                cx,
+            ));
+        } else if kind == Confirmation::Delete {
+            actions = actions.child(self.dialog_button(
+                "confirm-delete",
+                self.tr("确认删除"),
+                ButtonTone::Destructive,
                 |view, _, cx| {
-                    view.confirmation = None;
+                    view.delete_current();
                     cx.notify();
                 },
                 cx,
-            )
-            .tab_stop(true),
-        );
-        if matches!(kind, Confirmation::Rename(_)) {
-            actions = actions.child(
-                self.button(
-                    "confirm-rename",
-                    self.tr("保存"),
-                    ButtonTone::Primary,
-                    Self::rename_current,
-                    cx,
-                )
-                .tab_stop(true),
-            );
-        } else if kind == Confirmation::Delete {
-            actions = actions.child(
-                self.button(
-                    "confirm-delete",
-                    self.tr("确认删除"),
-                    ButtonTone::Destructive,
-                    |view, _, cx| {
-                        view.delete_current();
-                        cx.notify();
-                    },
-                    cx,
-                )
-                .tab_stop(true),
-            );
+            ));
         } else {
             actions = actions
-                .child(
-                    self.button(
-                        "discard-close",
-                        self.tr("放弃并关闭"),
-                        ButtonTone::Destructive,
-                        |view, _, cx| {
-                            view.discard();
+                .child(self.dialog_button(
+                    "discard-close",
+                    self.tr("放弃并关闭"),
+                    ButtonTone::Destructive,
+                    |view, _, cx| {
+                        view.discard();
+                        view.close_window(cx);
+                    },
+                    cx,
+                ))
+                .child(self.dialog_button(
+                    "save-close",
+                    self.tr("保存并关闭"),
+                    ButtonTone::Primary,
+                    |view, _, cx| {
+                        view.confirmation = None;
+                        view.save();
+                        if !view.dirty() {
                             view.close_window(cx);
-                        },
-                        cx,
-                    )
-                    .tab_stop(true),
-                )
-                .child(
-                    self.button(
-                        "save-close",
-                        self.tr("保存并关闭"),
-                        ButtonTone::Primary,
-                        |view, _, cx| {
-                            view.confirmation = None;
-                            view.save();
-                            if !view.dirty() {
-                                view.close_window(cx);
-                            } else {
-                                cx.notify();
-                            }
-                        },
-                        cx,
-                    )
-                    .tab_stop(true),
-                );
+                        } else {
+                            cx.notify();
+                        }
+                    },
+                    cx,
+                ));
         }
         div()
             .id("confirmation")
@@ -2457,6 +2924,7 @@ impl CapselleUi {
                     .id("dialog")
                     .role(Role::Dialog)
                     .aria_label(title.clone())
+                    .rounded(px(16.))
                     .shadow_lg()
                     .w(px(460.))
                     .p_5()
@@ -2484,6 +2952,24 @@ impl CapselleUi {
         let p = self.palette();
         let profile = self.displayed_profile();
         let diagnostics = &self.diagnostics;
+        let category_direction = self.category_direction;
+        let category_revision = self.category_revision;
+        let animate_list = |list: gpui::AnyElement| {
+            div()
+                .relative()
+                .child(list)
+                .with_animation(
+                    format!("key-list-{}-{category_revision}", self.category.as_str()),
+                    Animation::new(Duration::from_millis(210)).with_easing(pane_ease),
+                    move |style, progress| {
+                        let remaining = 1. - progress;
+                        style
+                            .left(px(category_direction * 12. * remaining))
+                            .opacity(0.35 + 0.65 * progress)
+                    },
+                )
+                .into_any_element()
+        };
         if self.category == Category::Custom {
             let list = surface(p).id("custom-mapping-list").flex().flex_col();
             let mut rows = div().flex().flex_col();
@@ -2499,12 +2985,32 @@ impl CapselleUi {
                 rows = rows.child(
                     div()
                         .px_4()
-                        .py_5()
-                        .text_sm()
-                        .text_color(rgb(p.muted))
-                        .child(self.tr(
-                            "还没有自定义映射。新增一条后，分别录制 Caps 触发键和输出组合键。",
-                        )),
+                        .py_8()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .size(px(36.))
+                                .rounded(px(10.))
+                                .bg(rgba(p.accent_soft))
+                                .text_color(rgb(p.accent_ink))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon("\u{E765}", 17.)),
+                        )
+                        .child(
+                            div()
+                                .max_w(px(420.))
+                                .text_center()
+                                .text_sm()
+                                .text_color(rgb(p.muted))
+                                .child(self.tr(
+                                    "还没有自定义映射。新增一条后，分别录制 Caps 触发键和输出组合键。",
+                                )),
+                        ),
                 );
             }
             for (index, binding) in mappings.iter().enumerate() {
@@ -2553,7 +3059,11 @@ impl CapselleUi {
                         _ => i18n::diagnostic(self.language, &diagnostic.message),
                     })
                     .collect::<Vec<_>>();
+                let row_id = format!("custom-map-{}", binding.id);
+                let row_hover_id: SharedString = row_id.clone().into();
+                let row_hovered = self.is_hovered(&row_id);
                 let mut row = div()
+                    .id(row_id)
                     .px_4()
                     .py_3()
                     .min_h(px(58.))
@@ -2561,6 +3071,9 @@ impl CapselleUi {
                     .flex_wrap()
                     .items_center()
                     .gap_3()
+                    .on_hover(cx.listener(move |view, hovered, _, cx| {
+                        view.set_hovered(row_hover_id.clone(), *hovered, cx);
+                    }))
                     .when(index > 0, |s| s.border_t_1().border_color(rgba(p.border)))
                     .child(div().flex_1().text_sm().child(format!(
                         "{} {}",
@@ -2572,6 +3085,9 @@ impl CapselleUi {
                     (self.tr("输出"), output, output_recording, output_id),
                 ] {
                     let target_id = target.clone();
+                    let record_id = format!("record-map-{target_id}");
+                    let record_hover_id: SharedString = record_id.clone().into();
+                    let record_hovered = self.is_hovered(&record_id);
                     let recording_animation_id = format!("recording-feedback-{target_id}");
                     let recording_label_id = format!("recording-label-{target_id}-{recording}");
                     row = row.child(
@@ -2582,7 +3098,7 @@ impl CapselleUi {
                             .child(div().text_xs().text_color(rgb(p.muted)).child(label))
                             .child(
                                 div()
-                                    .id(format!("record-map-{target_id}"))
+                                    .id(record_id)
                                     .role(Role::Button)
                                     .aria_label(if label == self.tr("输出") {
                                         self.tr("录制映射输出组合键")
@@ -2594,7 +3110,7 @@ impl CapselleUi {
                                     .min_w(px(112.))
                                     .h(px(32.))
                                     .px_3()
-                                    .rounded(px(4.))
+                                    .rounded(px(8.))
                                     .border_1()
                                     .border_color(rgba(if recording {
                                         rgba_from_rgb(p.accent, 255)
@@ -2612,15 +3128,13 @@ impl CapselleUi {
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
-                                    .hover(move |style| {
-                                        if recording {
-                                            style
-                                        } else {
-                                            style.border_color(rgb(p.accent)).bg(rgba(p.hover))
-                                        }
-                                    })
                                     .active(move |style| style.bg(rgba(p.accent_soft)))
-                                    .focus_visible(move |style| style.border_color(rgb(p.accent)))
+                                    .focus_visible(move |style| {
+                                        style.border_color(rgb(p.accent)).shadow(focus_ring(p))
+                                    })
+                                    .on_hover(cx.listener(move |view, hovered, _, cx| {
+                                        view.set_hovered(record_hover_id.clone(), *hovered, cx);
+                                    }))
                                     .on_click(cx.listener(move |view, _, _, cx| {
                                         if recording {
                                             view.cancel_recording();
@@ -2649,33 +3163,63 @@ impl CapselleUi {
                                     )
                                     .with_spring(
                                         recording_animation_id,
-                                        self.spring().with_epsilon(0.15).to(if recording {
-                                            1.
+                                        self.focus_spring().to(if recording {
+                                            1.0f32
+                                        } else if record_hovered {
+                                            0.5f32
                                         } else {
-                                            0.
+                                            0.0f32
                                         }),
                                         move |style, progress| {
-                                            style
-                                                .border_color(blend(
-                                                    p.border,
-                                                    rgba_from_rgb(p.accent, 255),
-                                                    progress,
-                                                ))
-                                                .bg(blend(p.surface_alt, p.accent_soft, progress))
-                                                .text_color(blend(
-                                                    rgba_from_rgb(p.text, 255),
-                                                    rgba_from_rgb(p.accent_ink, 255),
-                                                    progress,
-                                                ))
+                                            let t = progress.clamp(0., 1.);
+                                            let (border, fill, ink) = if t >= 0.995 {
+                                                (
+                                                    rgba(rgba_from_rgb(p.accent, 255)),
+                                                    rgba(p.accent_soft),
+                                                    rgba(rgba_from_rgb(p.accent_ink, 255)),
+                                                )
+                                            } else if t <= 0.005 {
+                                                (
+                                                    rgba(p.border),
+                                                    rgba(p.surface_alt),
+                                                    rgba(rgba_from_rgb(p.text, 255)),
+                                                )
+                                            } else if t <= 0.5 {
+                                                let k = t * 2.;
+                                                (
+                                                    blend(
+                                                        p.border,
+                                                        rgba_from_rgb(p.accent, 255),
+                                                        k,
+                                                    ),
+                                                    blend(p.surface_alt, p.hover, k),
+                                                    rgba(rgba_from_rgb(p.text, 255)),
+                                                )
+                                            } else {
+                                                let k = (t - 0.5) * 2.;
+                                                (
+                                                    rgba(rgba_from_rgb(p.accent, 255)),
+                                                    blend(p.hover, p.accent_soft, k),
+                                                    blend(
+                                                        rgba_from_rgb(p.text, 255),
+                                                        rgba_from_rgb(p.accent_ink, 255),
+                                                        k,
+                                                    ),
+                                                )
+                                            };
+                                            style.border_color(border).bg(fill).text_color(ink)
                                         },
                                     ),
                             ),
                     );
                 }
                 let keyboard_id = id.clone();
+                let remove_id = format!("remove-map-{}", binding.id);
+                let remove_hover_id: SharedString = remove_id.clone().into();
+                let remove_hovered = self.is_hovered(&remove_id);
                 row = row.child(
                     div()
-                        .id(format!("remove-map-{}", binding.id))
+                        .id(remove_id)
                         .role(Role::Button)
                         .aria_label(format!("{} {}", self.tr("删除自定义映射"), index + 1))
                         .focusable()
@@ -2687,10 +3231,14 @@ impl CapselleUi {
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .hover(move |s| s.bg(rgba(p.hover)))
                         .focus_visible(move |s| {
-                            s.bg(rgba(p.accent_soft)).text_color(rgb(p.accent_ink))
+                            s.bg(rgba(p.accent_soft))
+                                .text_color(rgb(p.accent_ink))
+                                .shadow(focus_ring(p))
                         })
+                        .on_hover(cx.listener(move |view, hovered, _, cx| {
+                            view.set_hovered(remove_hover_id.clone(), *hovered, cx);
+                        }))
                         .on_click(
                             cx.listener(move |view, _, _, cx| view.remove_custom_mapping(&id, cx)),
                         )
@@ -2701,6 +3249,12 @@ impl CapselleUi {
                                 cx.stop_propagation();
                             }
                         }))
+                        .with_spring(
+                            format!("remove-map-{}-hover", binding.id),
+                            self.focus_spring()
+                                .to(if remove_hovered { 1.0f32 } else { 0.0f32 }),
+                            move |style, progress| style.bg(blend(0, p.hover, progress)),
+                        )
                         .child(icon("\u{EA39}", 15.)),
                 );
                 if !diagnostics.is_empty() {
@@ -2712,9 +3266,16 @@ impl CapselleUi {
                             .child(diagnostics.join(" · ")),
                     );
                 }
-                rows = rows.child(row);
+                rows = rows.child(
+                    row.with_spring(
+                        format!("custom-map-{}-hover", binding.id),
+                        self.focus_spring()
+                            .to(if row_hovered { 1.0f32 } else { 0.0f32 }),
+                        move |style, progress| style.bg(blend(0, p.hover, progress)),
+                    ),
+                );
             }
-            return list.child(rows).into_any_element();
+            return animate_list(list.child(rows).into_any_element());
         }
         let mut list = surface(p).id("key-list").flex().flex_col();
         for (index, item) in self
@@ -2771,9 +3332,14 @@ impl CapselleUi {
                     shortcut.as_str()
                 };
                 let keyboard_target = binding_id.clone();
+                let record_id = format!("record-{binding_id}");
+                let record_hover_id: SharedString = record_id.clone().into();
+                let record_hovered = self.is_hovered(&record_id);
+                let recording_animation_id = format!("recording-feedback-{binding_id}");
+                let recording_label_id = format!("recording-label-{binding_id}-{recording}");
                 let mut controls = div().flex().items_center().gap_1().child(
                     div()
-                        .id(format!("record-{binding_id}"))
+                        .id(record_id)
                         .role(Role::Button)
                         .aria_label(if window_gesture {
                             format!("{} {} {button_label}", self.tr("录入前缀"), action_name)
@@ -2785,25 +3351,27 @@ impl CapselleUi {
                         .min_w(px(112.))
                         .h(px(30.))
                         .px_3()
-                        .rounded_md()
+                        .rounded(px(8.))
                         .border_1()
-                        .border_color(rgba(if recording {
-                            (p.accent << 8) | 0xFF
-                        } else {
-                            p.border
-                        }))
-                        .bg(rgba(if recording {
-                            p.accent_soft
-                        } else {
-                            p.surface_alt
-                        }))
+                        .border_color(rgba(p.border))
+                        .bg(rgba(p.surface_alt))
                         .text_sm()
-                        .text_color(rgb(if recording { p.accent_ink } else { p.text }))
+                        .text_color(rgb(p.text))
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .hover(move |s| s.border_color(rgb(p.accent)).bg(rgba(p.accent_soft)))
+                        .active(move |s| {
+                            if recording {
+                                s
+                            } else {
+                                s.bg(rgba(p.accent_soft)).border_color(rgb(p.accent_ink))
+                            }
+                        })
+                        .focus_visible(move |s| s.border_color(rgb(p.accent)).shadow(focus_ring(p)))
+                        .on_hover(cx.listener(move |view, hovered, _, cx| {
+                            view.set_hovered(record_hover_id.clone(), *hovered, cx);
+                        }))
                         .on_click(cx.listener(move |view, _, _, cx| {
                             if recording {
                                 view.cancel_recording();
@@ -2826,7 +3394,64 @@ impl CapselleUi {
                                 cx.stop_propagation();
                             }
                         }))
-                        .child(button_label.to_owned()),
+                        .child(
+                            div()
+                                .relative()
+                                .with_animation(
+                                    recording_label_id,
+                                    Animation::new(Duration::from_millis(150))
+                                        .with_easing(pane_ease),
+                                    |style, progress| {
+                                        style.top(px(3. * (1. - progress))).opacity(progress)
+                                    },
+                                )
+                                .child(button_label.to_owned()),
+                        )
+                        .with_spring(
+                            recording_animation_id,
+                            self.focus_spring().to(if recording {
+                                1.0f32
+                            } else if record_hovered {
+                                0.5f32
+                            } else {
+                                0.0f32
+                            }),
+                            move |style, progress| {
+                                let t = progress.clamp(0., 1.);
+                                let (border, fill, ink) = if t >= 0.995 {
+                                    (
+                                        rgba(rgba_from_rgb(p.accent, 255)),
+                                        rgba(p.accent_soft),
+                                        rgba(rgba_from_rgb(p.accent_ink, 255)),
+                                    )
+                                } else if t <= 0.005 {
+                                    (
+                                        rgba(p.border),
+                                        rgba(p.surface_alt),
+                                        rgba(rgba_from_rgb(p.text, 255)),
+                                    )
+                                } else if t <= 0.5 {
+                                    let k = t * 2.;
+                                    (
+                                        blend(p.border, rgba_from_rgb(p.accent, 255), k),
+                                        blend(p.surface_alt, p.accent_soft, k),
+                                        rgba(rgba_from_rgb(p.text, 255)),
+                                    )
+                                } else {
+                                    let k = (t - 0.5) * 2.;
+                                    (
+                                        rgba(rgba_from_rgb(p.accent, 255)),
+                                        rgba(p.accent_soft),
+                                        blend(
+                                            rgba_from_rgb(p.text, 255),
+                                            rgba_from_rgb(p.accent_ink, 255),
+                                            k,
+                                        ),
+                                    )
+                                };
+                                style.border_color(border).bg(fill).text_color(ink)
+                            },
+                        ),
                 );
                 if window_gesture {
                     if recording {
@@ -2867,9 +3492,12 @@ impl CapselleUi {
                 }
                 if binding.enabled {
                     let action = binding.id.clone();
+                    let clear_id = format!("clear-{}", binding.id);
+                    let clear_hover_id: SharedString = clear_id.clone().into();
+                    let clear_hovered = self.is_hovered(&clear_id);
                     controls = controls.child(
                         div()
-                            .id(format!("clear-{}", binding.id))
+                            .id(clear_id)
                             .role(Role::Button)
                             .aria_label(format!("{} {}", self.tr("清除快捷键"), action_name))
                             .focusable()
@@ -2881,7 +3509,17 @@ impl CapselleUi {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .hover(move |s| s.bg(rgba(p.hover)).text_color(rgb(p.text)))
+                            .active(move |s| {
+                                s.bg(rgba(p.accent_soft)).text_color(rgb(p.accent_ink))
+                            })
+                            .focus_visible(move |s| {
+                                s.bg(rgba(p.accent_soft))
+                                    .text_color(rgb(p.accent_ink))
+                                    .shadow(focus_ring(p))
+                            })
+                            .on_hover(cx.listener(move |view, hovered, _, cx| {
+                                view.set_hovered(clear_hover_id.clone(), *hovered, cx);
+                            }))
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.focus.focus(window, cx);
                                 view.clear_binding(&action, cx)
@@ -2896,6 +3534,18 @@ impl CapselleUi {
                                     }
                                 }
                             }))
+                            .with_spring(
+                                format!("clear-{}-hover", binding.id),
+                                self.focus_spring()
+                                    .to(if clear_hovered { 1.0f32 } else { 0.0f32 }),
+                                move |style, progress| {
+                                    style.bg(blend(0, p.hover, progress)).text_color(blend(
+                                        rgba_from_rgb(p.muted, 255),
+                                        rgba_from_rgb(p.text, 255),
+                                        progress,
+                                    ))
+                                },
+                            )
                             .child(icon("\u{EA39}", 15.)),
                     );
                 } else {
@@ -2937,15 +3587,21 @@ impl CapselleUi {
                 }
                 shortcuts = shortcuts.child(binding_view);
             }
+            let row_id = format!("action-row-{}", item.id);
+            let row_hover_id: SharedString = row_id.clone().into();
+            let row_hovered = self.is_hovered(&row_id);
             list = list.child(
                 div()
-                    .id(format!("action-row-{}", item.id))
+                    .id(row_id)
                     .px_4()
                     .py_3()
                     .min_h(px(54.))
                     .flex()
                     .items_center()
                     .gap_4()
+                    .on_hover(cx.listener(move |view, hovered, _, cx| {
+                        view.set_hovered(row_hover_id.clone(), *hovered, cx);
+                    }))
                     .when(index > 0, |s| s.border_t_1().border_color(rgba(p.border)))
                     .child(
                         div()
@@ -2954,10 +3610,16 @@ impl CapselleUi {
                             .text_sm()
                             .child(action_name.clone()),
                     )
-                    .child(shortcuts),
+                    .child(shortcuts)
+                    .with_spring(
+                        format!("action-row-{}-hover", item.id),
+                        self.focus_spring()
+                            .to(if row_hovered { 1.0f32 } else { 0.0f32 }),
+                        move |style, progress| style.bg(blend(0, p.hover, progress)),
+                    ),
             );
         }
-        list.into_any_element()
+        animate_list(list.into_any_element())
     }
 
     fn settings(&self, wide: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2991,13 +3653,28 @@ impl CapselleUi {
             },
             cx,
         );
+        let injection_method = self.segmented(
+            "injection-method",
+            &[
+                ("scan_code", "扫描码"),
+                ("virtual_key", "虚拟键"),
+                ("legacy", "传统事件"),
+            ],
+            self.settings.injection_method.as_str(),
+            true,
+            |view, value, _| {
+                view.settings.injection_method = InjectionMethod::from_str(value);
+                view.save_settings();
+            },
+            cx,
+        );
         let language = self.language_picker(cx);
         let appearance = surface(p)
-            .child(control_row(self.tr("主题"), theme, p, false))
+            .child(control_row(self.tr("主题"), theme))
             .child(line(p))
-            .child(control_row(self.tr("语言"), language, p, false))
+            .child(control_row(self.tr("语言"), language))
             .child(line(p))
-            .child(control_row(self.tr("背景材质"), material, p, true));
+            .child(control_row(self.tr("背景材质"), material));
         let startup = surface(p)
             .child(self.switch_row(
                 "autostart",
@@ -3090,8 +3767,6 @@ impl CapselleUi {
                     |view, _, cx| view.start_recording("caps-key".into(), cx),
                     cx,
                 ),
-                p,
-                false,
             ))
             .when(
                 self.diagnostics
@@ -3121,8 +3796,18 @@ impl CapselleUi {
                 },
                 cx,
             ))
+            .child(line(p))
+            .child(control_row(self.tr("注入方式"), injection_method))
+            .child(
+                div()
+                    .px_4()
+                    .pb_3()
+                    .text_size(px(12.))
+                    .text_color(rgb(p.muted))
+                    .child(self.tr("注入方式可能影响游戏反作弊兼容性。")),
+            )
             .when(!self.settings.swap_caps_escape, |input| {
-                input.child(self.switch_row(
+                input.child(line(p)).child(self.switch_row(
                     "suppress-modified-caps",
                     self.tr("屏蔽修饰键+CapsLock"),
                     self.settings.suppress_modified_caps,
@@ -3164,54 +3849,64 @@ impl CapselleUi {
                 |view, _, cx| view.restart_input(cx),
                 cx,
             ),
-            p,
-            false,
         ));
         let service = service.when(!self.input_notice.is_empty(), |service| {
             service.child(
                 div()
-                    .px_3()
+                    .px_4()
                     .pb_2()
                     .text_xs()
                     .text_color(rgb(p.muted))
                     .child(self.input_notice.clone()),
             )
         });
-        let column = || {
-            div()
-                .min_w(px(0.))
-                .when(wide, |s| s.flex_1())
-                .flex()
-                .flex_col()
-                .gap_5()
+        let section = |title: &str, content: gpui::Div, order: u64| {
+            let delay = order * 28;
+            group(title, content, p)
+                .relative()
+                .when(wide, |s| s.flex_1().min_w(px(0.)))
+                .with_animation(
+                    format!("settings-{}-{order}", self.page_revision),
+                    Animation::new(Duration::from_millis(210 + delay)),
+                    move |s, progress| {
+                        let elapsed = progress * (210 + delay) as f32;
+                        let t = pane_ease((elapsed - delay as f32) / 210.);
+                        s.top(px(12. * (1. - t))).opacity(t)
+                    },
+                )
         };
-        div()
-            .flex()
-            .flex_col()
-            .gap_5()
-            .child(
-                div()
-                    .flex()
-                    .gap_4()
-                    .when(!wide, |s| s.flex_col())
-                    .child(
-                        column()
-                            .child(group(self.tr("外观"), appearance, p))
-                            .child(group(self.tr("输入"), input, p)),
-                    )
-                    .child(
-                        column()
-                            .child(group(self.tr("启动与托盘"), startup, p))
-                            .child(group(self.tr("后台服务"), service, p)),
-                    ),
-            )
-            .child(
-                div()
-                    .self_center()
-                    .text_size(px(13.))
-                    .text_color(rgb(p.muted))
-                    .child(format!("Capselle {}", env!("CARGO_PKG_VERSION"))),
-            )
+        let appearance = section(self.tr("外观"), appearance, 0);
+        let input = section(self.tr("输入"), input, if wide { 2 } else { 1 });
+        let startup = section(self.tr("启动与托盘"), startup, if wide { 3 } else { 2 });
+        let service = section(self.tr("后台服务"), service, if wide { 1 } else { 3 });
+        let layout = div().flex().flex_col().gap_5();
+        let layout = if wide {
+            let row = || div().flex().items_start().gap_5();
+            layout
+                .child(row().child(appearance).child(service))
+                .child(row().child(input).child(startup))
+        } else {
+            layout
+                .child(appearance)
+                .child(input)
+                .child(startup)
+                .child(service)
+        };
+        layout.child(
+            div()
+                .self_center()
+                .flex()
+                .items_center()
+                .px_3()
+                .py_1()
+                .rounded_full()
+                .border_1()
+                .border_color(rgba(p.border))
+                .bg(rgba(p.surface_alt))
+                .text_size(px(12.))
+                .text_color(rgb(p.muted))
+                .child(format!("Capselle {}", env!("CARGO_PKG_VERSION"))),
+        )
     }
 }
 
@@ -3287,13 +3982,34 @@ fn logo_image() -> std::sync::Arc<gpui::Image> {
     .clone()
 }
 
+fn card_shadow(p: Palette) -> Vec<gpui::BoxShadow> {
+    let color = if p.dark { 0x00000059 } else { 0x24243312 };
+    vec![gpui::BoxShadow::new(px(0.), px(1.), rgba(color).into()).blur_radius(px(3.))]
+}
+
+fn elevated_shadow(p: Palette) -> Vec<gpui::BoxShadow> {
+    let color = if p.dark { 0x00000066 } else { 0x0000001F };
+    vec![gpui::BoxShadow::new(px(0.), px(1.), rgba(color).into()).blur_radius(px(2.))]
+}
+
+fn focus_ring(p: Palette) -> Vec<gpui::BoxShadow> {
+    let mut shadows = elevated_shadow(p);
+    shadows.push(
+        gpui::BoxShadow::new(px(0.), px(0.), rgba(rgba_from_rgb(p.accent, 0x66)).into())
+            .blur_radius(px(3.))
+            .spread_radius(px(1.)),
+    );
+    shadows
+}
+
 fn surface(p: Palette) -> gpui::Div {
     div()
-        .rounded(px(8.))
+        .rounded(px(14.))
         .overflow_hidden()
         .border_1()
         .border_color(rgba(p.border))
         .bg(rgba(p.surface))
+        .shadow(card_shadow(p))
 }
 fn section_title(label: &str, p: Palette) -> gpui::Div {
     div()
@@ -3305,31 +4021,19 @@ fn section_title(label: &str, p: Palette) -> gpui::Div {
 fn line(p: Palette) -> gpui::Div {
     div().h(px(1.)).mx_4().bg(rgba(p.border))
 }
-fn control_row(
-    label: &str,
-    control: impl IntoElement,
-    p: Palette,
-    border: bool,
-) -> impl IntoElement {
+fn control_row(label: &str, control: impl IntoElement) -> impl IntoElement {
     div()
         .min_h(px(52.))
         .py_2()
         .px_4()
         .flex()
+        .flex_wrap()
         .items_center()
-        .justify_between()
-        .gap_4()
-        .when(border, |s| s.border_t_1().border_color(rgba(p.border)))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .text_sm()
-                .child(label.to_string()),
-        )
-        .child(div().flex_shrink_0().child(control))
+        .gap_2()
+        .child(div().text_sm().child(label.to_string()))
+        .child(div().ml_auto().flex_shrink_0().child(control))
 }
-fn group(title: &str, content: impl IntoElement, p: Palette) -> impl IntoElement {
+fn group(title: &str, content: impl IntoElement, p: Palette) -> gpui::Div {
     div()
         .flex()
         .flex_col()
@@ -3375,7 +4079,9 @@ fn modifier_hint(label: &str, key: String, p: Palette) -> impl IntoElement {
 fn info_row(label: &str, keys: &str, p: Palette, border: bool) -> impl IntoElement {
     div()
         .px_4()
-        .h(px(46.))
+        .min_h(px(42.))
+        .py_2()
+        .gap_4()
         .flex()
         .items_center()
         .justify_between()
@@ -3391,8 +4097,9 @@ fn icon(glyph: &str, size: f32) -> impl IntoElement {
         .child(glyph.to_string())
 }
 fn blend(a: u32, b: u32, progress: f32) -> gpui::Rgba {
-    let a = rgba(a);
-    let b = rgba(b);
+    mix(rgba(a), rgba(b), progress)
+}
+fn mix(a: gpui::Rgba, b: gpui::Rgba, progress: f32) -> gpui::Rgba {
     let t = progress.clamp(0., 1.);
     gpui::Rgba {
         r: a.r + (b.r - a.r) * t,
@@ -3481,11 +4188,11 @@ fn action_key(profile: &Profile, id: &str, language: Language) -> String {
         .map(|chord| chord_label(chord, language))
         .unwrap_or_else(|| "—".into())
 }
-fn keypad(keys: [String; 4], p: Palette) -> impl IntoElement {
+fn keypad(keys: [String; 4], p: Palette, wide: bool) -> impl IntoElement {
     let key = |label: &str, arrow: &str| {
         div()
             .relative()
-            .w(px(78.))
+            .w(px(if wide { 88. } else { 78. }))
             .h(px(62.))
             .flex()
             .flex_shrink_0()
@@ -3535,8 +4242,7 @@ fn keypad(keys: [String; 4], p: Palette) -> impl IntoElement {
         .flex_col()
         .items_center()
         .gap_1()
-        .pt_5()
-        .pb_2()
+        .pt_3()
         .child(key(&keys[0], "\u{E70E}"))
         .child(
             div()
@@ -3641,20 +4347,35 @@ impl Render for CapselleUi {
                 .into_any_element(),
         };
         let scroll_id = format!("{}-{}", self.page.index(), self.category.as_str());
+        let page_body = div()
+            .relative()
+            .w_full()
+            .max_w(px(1040.))
+            .mx_auto()
+            .pb_5()
+            .child(body);
+        let page = self.page;
+        let page_body = if page == Page::Keys {
+            page_body.into_any_element()
+        } else {
+            page_body
+                .with_animation(
+                    format!("page-enter-{}", self.page_revision),
+                    Animation::new(Duration::from_millis(200)).with_easing(pane_ease),
+                    |s, t| s.top(px(8. * (1. - t))).opacity(t),
+                )
+                .into_any_element()
+        };
         let content = div()
             .id(format!("page-scroll-{scroll_id}"))
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
-            .child(div().relative().pb_5().child(body).with_animation(
-                format!("page-enter-{}", self.page_revision),
-                Animation::new(Duration::from_millis(220)).with_easing(pane_ease),
-                |s, progress| s.top(px(8. * (1. - progress))).opacity(progress),
-            ));
+            .child(page_body);
         // A client-area button needs both mouse messages. Keep the native caption
         // hit target on its sibling so Windows cannot consume the button press.
         let header = div()
-            .h(px(76.))
+            .h(px(68.))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -3668,7 +4389,18 @@ impl Render for CapselleUi {
                     .window_control_area(WindowControlArea::Drag)
                     .text_size(px(24.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(self.page.label(self.language)),
+                    .child(
+                        div()
+                            .relative()
+                            .with_animation(
+                                format!("page-title-{}", self.page_revision),
+                                Animation::new(Duration::from_millis(170)).with_easing(pane_ease),
+                                |style, progress| {
+                                    style.top(px(4. * (1. - progress))).opacity(progress)
+                                },
+                            )
+                            .child(self.page.label(self.language)),
+                    ),
             )
             .child(self.close_button(cx));
         let recording = self.recording.is_some();
@@ -3684,7 +4416,14 @@ impl Render for CapselleUi {
                     .bg(rgba(content_background))
                     .child(header)
                     .when(self.page == Page::Keys, |s| {
-                        s.child(self.editor_toolbar(cx))
+                        s.child(
+                            div()
+                                .w_full()
+                                .max_w(px(1040.))
+                                .mx_auto()
+                                .flex_shrink_0()
+                                .child(self.editor_toolbar(cx)),
+                        )
                     })
                     .child(content)
                     .when(recording || !self.notice.is_empty(), |s| {
@@ -3694,22 +4433,43 @@ impl Render for CapselleUi {
                             self.notice.clone()
                         };
                         let message_id = format!("status-message-{recording}-{}", message.len());
+                        let (dot, fill, border, ink) = if recording {
+                            (
+                                p.accent,
+                                rgba(p.accent_soft),
+                                rgba(rgba_from_rgb(p.accent, 0x45)),
+                                p.accent_ink,
+                            )
+                        } else {
+                            (p.muted, rgba(p.surface_alt), rgba(p.border), p.muted)
+                        };
                         s.child(
-                            div()
-                                .id(message_id.clone())
-                                .flex_shrink_0()
-                                .py_2()
-                                .text_size(px(13.))
-                                .text_color(rgb(p.muted))
-                                .child(message)
-                                .with_animation(
-                                    message_id,
-                                    Animation::new(Duration::from_millis(170))
-                                        .with_easing(pane_ease),
-                                    |style, progress| {
-                                        style.top(px(5. * (1. - progress))).opacity(progress)
-                                    },
-                                ),
+                            div().flex_shrink_0().pb_2().flex().child(
+                                div()
+                                    .id(message_id.clone())
+                                    .relative()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded(px(10.))
+                                    .border_1()
+                                    .border_color(border)
+                                    .bg(fill)
+                                    .text_size(px(13.))
+                                    .text_color(rgb(ink))
+                                    .child(div().size(px(6.)).rounded_full().bg(rgb(dot)))
+                                    .child(message)
+                                    .with_animation(
+                                        message_id,
+                                        Animation::new(Duration::from_millis(170))
+                                            .with_easing(pane_ease),
+                                        |style, progress| {
+                                            style.top(px(5. * (1. - progress))).opacity(progress)
+                                        },
+                                    ),
+                            ),
                         )
                     })
                     .when(self.dirty(), |s| s.child(self.draft_bar(cx))),

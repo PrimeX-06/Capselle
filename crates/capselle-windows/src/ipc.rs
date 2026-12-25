@@ -192,13 +192,22 @@ pub fn activate_mapping() -> Result<Status, String> {
     if !status.paused {
         return Ok(status);
     }
-    let response = request(&Request::Resume)?;
+    set_mapping_paused(false)
+}
+
+pub fn set_mapping_paused(paused: bool) -> Result<Status, String> {
+    let command = if paused {
+        Request::Pause
+    } else {
+        Request::Resume
+    };
+    let response = request(&command)?;
     if !response.ok {
         let message = current_language().text(
-            "Could not resume keyboard mapping.",
-            "无法恢复键位映射。",
-            "無法恢復按鍵對應。",
-            "無法恢復按鍵對應。",
+            "Could not change keyboard mapping state.",
+            "无法切换键位映射状态。",
+            "無法切換按鍵對應狀態。",
+            "無法切換按鍵對應狀態。",
         );
         return Err(format!("{message} {}", response.message));
     }
@@ -208,17 +217,17 @@ pub fn activate_mapping() -> Result<Status, String> {
             && response.ok
             && let Some(status) = response.status
             && status.running
-            && !status.paused
+            && status.paused == paused
         {
             return Ok(status);
         }
         if Instant::now() >= deadline {
             return Err(current_language()
                 .text(
-                    "The background service could not resume keyboard mapping.",
-                    "后台未能恢复键位映射。",
-                    "背景服務未能恢復按鍵對應。",
-                    "背景服務未能恢復按鍵對應。",
+                    "The background service did not apply the mapping state change.",
+                    "后台未能切换键位映射状态。",
+                    "背景服務未能切換按鍵對應狀態。",
+                    "背景服務未能切換按鍵對應狀態。",
                 )
                 .into());
         }

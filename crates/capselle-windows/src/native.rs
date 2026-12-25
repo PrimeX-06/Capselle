@@ -467,6 +467,7 @@ const REFRESH_TRAY: usize = 103;
 const MENU_RESULT: usize = 104;
 pub const TRAY_SETTINGS: u32 = 1;
 pub const TRAY_KEYS: u32 = 2;
+pub const TRAY_TOGGLE_PAUSE: u32 = 3;
 pub const TRAY_RESTART: u32 = 4;
 pub const TRAY_EXIT: u32 = 5;
 pub const TRAY_MENU: u32 = 7;

@@ -1,4 +1,4 @@
-use super::{Palette, rgba_from_rgb};
+use super::{Palette, focus_ring, rgba_from_rgb};
 use capselle_model::Language;
 use gpui::{
     Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
@@ -337,7 +337,7 @@ impl Render for NameInput {
             .rounded_lg()
             .border_1()
             .border_color(rgba(p.border))
-            .focus(move |s| s.border_color(rgb(p.accent)))
+            .focus(move |s| s.border_color(rgb(p.accent)).shadow(focus_ring(p)))
             .bg(rgba(p.window))
             .text_color(rgb(p.text))
             .text_sm()

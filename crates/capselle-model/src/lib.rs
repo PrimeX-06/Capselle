@@ -45,6 +45,35 @@ impl Modifier {
         }
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+#[serde(rename_all = "snake_case")]
+pub enum InjectionMethod {
+    ScanCode,
+    VirtualKey,
+    Legacy,
+}
+impl Default for InjectionMethod {
+    fn default() -> Self {
+        Self::ScanCode
+    }
+}
+impl InjectionMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ScanCode => "scan_code",
+            Self::VirtualKey => "virtual_key",
+            Self::Legacy => "legacy",
+        }
+    }
+    pub fn from_str(value: &str) -> Self {
+        match value {
+            "virtual_key" => Self::VirtualKey,
+            "legacy" => Self::Legacy,
+            _ => Self::ScanCode,
+        }
+    }
+}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Chord {
@@ -692,6 +721,7 @@ pub struct Settings {
     pub disable_hotkeys_fullscreen: bool,
     pub swap_caps_escape: bool,
     pub suppress_modified_caps: bool,
+    pub injection_method: InjectionMethod,
     pub show_tray: bool,
     pub launch_on_login: bool,
     pub elevated_agent: bool,
@@ -711,6 +741,7 @@ impl Default for Settings {
             disable_hotkeys_fullscreen: false,
             swap_caps_escape: false,
             suppress_modified_caps: false,
+            injection_method: InjectionMethod::ScanCode,
             show_tray: true,
             launch_on_login: false,
             elevated_agent: false,
